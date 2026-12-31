@@ -1,0 +1,18 @@
+{
+  "name": "ontario",
+  "version": 1,
+  "source": "IESO VEE Standard for the Ontario Smart Metering System, Issue 1.0 (2008-03-20), Table 7-5, Residential",
+  "max_demand_kw": 15,
+  "spike_min_kwh": 7.5,
+  "spike_third_min_kwh": 7.5,
+  "spike_ratio": 50,
+  "sum_check_kwh": 0.25,
+  "zero_days": 14,
+  "zero_run_hours": 3,
+  "kvarh_min": 0.1,
+  "max_estimation_days": 15,
+  "oldest_like_day": 30,
+  "newest_like_day": 1,
+  "number_like_days": 5,
+  "actions": {"max_demand": "flag", "spike": "flag", "sum": "flag", "negative": "off", "zero_run": "off"}
+}
