@@ -1,7 +1,9 @@
 # open-mdm
 
-Open-source meter data management for utilities. Early development: file loading, VEE, the review screen
-and billing work; there is no IESO export yet, and nothing here has been certified for real billing.
+**Alpha: for trying out, not for real customers.** What's left is in [TODO.md](TODO.md).
+
+Open-source meter data management for utilities, built around Ontario's rules. File loading, VEE,
+read review, accounts and billing work. There is no IESO export yet, and nothing here has been certified for real billing.
 
 ## Run it
 
