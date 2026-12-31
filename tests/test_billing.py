@@ -4,7 +4,8 @@ from decimal import Decimal as D
 
 import pytest
 
-from openmdm import billing, db, vee
+from openmdm import accounts as acc, billing, vee
+from openmdm.review import Refused
 from test_vee import DAY, FLAT, mdm, put   # noqa: F401
 
 PRICES = json.loads((billing.TARIFFS / "ontario-rpp-2026-11.json").read_text())
@@ -228,7 +229,7 @@ def test_other_reasons_to_hold(month):
 def accounts(month, *rows):
     path = month.tmp / "accounts.csv"
     path.write_text("\n".join(["account,meter,rate_class,plan,active_from,active_to", *rows]))
-    return db.register_accounts(month.pg, path)
+    return acc.load_accounts(month.pg, path)
 
 
 MOVED = ("A1,R1,residential,tou,2026-01-01,2026-12-14", "A2,R1,residential,tiered,2026-12-15,")
@@ -274,7 +275,7 @@ def test_a_bill_is_cancelled_if_the_account_had_already_closed(month):
 
 
 def test_two_accounts_cannot_have_a_meter_on_the_same_day(month):
-    with pytest.raises(SystemExit, match="same meter on the same days"):
+    with pytest.raises(Refused, match="Another account has this meter"):
         accounts(month, "A1,R1,residential,tou,2026-01-01,2026-12-15", "A2,R1,residential,tou,2026-12-15,")
     assert month.pg.execute("SELECT count(*) FROM account").fetchone()[0] == 1
 
@@ -352,46 +353,77 @@ def test_bills_over_the_web(month, monkeypatch):
 
 def test_a_plan_change_waits_ten_business_days():
     # Monday 7 December: the tenth business day, counting that one, is Friday the 18th.
-    assert billing.plan_start(date(2026, 12, 7)) == date(2026, 12, 19)
+    assert acc.plan_start(date(2026, 12, 7)) == date(2026, 12, 19)
     # Monday 21 December: skips weekends, Christmas and New Year's Day. Boxing Day is a Saturday and doesn't move.
-    assert billing.plan_start(date(2026, 12, 21)) == date(2027, 1, 6)
-    weekdays_off = lambda y: [d for d in (date(y, 1, 1) + n * DAY for n in range(365)) if d.weekday() < 5 and not billing.is_business_day(d)]
+    assert acc.plan_start(date(2026, 12, 21)) == date(2027, 1, 6)
+    weekdays_off = lambda y: [d for d in (date(y, 1, 1) + n * DAY for n in range(365)) if d.weekday() < 5 and not acc.is_business_day(d)]
     assert weekdays_off(2027) == [date(2027, *x) for x in [
         (1, 1), (2, 15), (3, 26), (3, 29), (5, 24), (7, 1), (8, 2), (9, 6), (10, 11), (11, 11), (12, 27)]]
     assert date(2022, 12, 27) in weekdays_off(2022) and date(2023, 1, 2) in weekdays_off(2023)   # Christmas, then New Year's Day, on a Sunday
-    assert billing.plan_start(date(2026, 12, 5)) == date(2026, 12, 19)   # a Saturday counts from Monday
+    assert acc.plan_start(date(2026, 12, 5)) == date(2026, 12, 19)   # a Saturday counts from Monday
 
 
-def plans(month, *rows):
-    path = month.tmp / "plans.csv"
-    path.write_text("\n".join(["account,received,plan,starts", *rows]))
-    return db.register_plans(month.pg, path, billing.plan_start)
+def changes(month, *rows, columns="account,received,plan,starts"):
+    path = month.tmp / "changes.csv"
+    path.write_text("\n".join([columns, *rows]))
+    return acc.load_changes(month.pg, path)
+
+
+FIRST, SECOND = (START, date(2026, 12, 14)), (date(2026, 12, 15), END)
+
+
+def current(month, field):
+    return [r[0] for r in month.pg.execute(f"SELECT detail->>'{field}' FROM bill b WHERE {billing.CURRENT} ORDER BY period_start")]
 
 
 def test_a_plan_change_starts_with_a_billing_period_and_leaves_older_bills_alone(month):
-    first, second = (START, date(2026, 12, 14)), (date(2026, 12, 15), END)
-    plan_of = lambda: [r[0] for r in month.pg.execute("SELECT detail->>'plan' FROM bill b WHERE " + billing.CURRENT + " ORDER BY period_start")]
-    billing.run(month.pg, month.ch, *first)
-    assert plans(month, "A1,2026-11-30,ulo,") == [("A1", "ulo", date(2026, 12, 12))]   # too late for the first period
-    billing.run(month.pg, month.ch, *second)
-    assert plan_of() == ["tou", "ulo"]
-    assert billing.run(month.pg, month.ch, *first)["unchanged"] == 1 and billing.periods_to_run_again(month.pg) == []
+    billing.run(month.pg, month.ch, *FIRST)
+    assert changes(month, "A1,2026-11-30,ulo,") == [("A1", date(2026, 12, 12))]   # too late for the first period
+    billing.run(month.pg, month.ch, *SECOND)
+    assert current(month, "plan") == ["tou", "ulo"]
+    assert billing.run(month.pg, month.ch, *FIRST)["unchanged"] == 1 and billing.periods_to_run_again(month.pg) == []
     # The same notice, processed sooner: the first period now needs correcting.
-    plans(month, "A1,2026-11-30,ulo,2026-12-01")
-    assert billing.periods_to_run_again(month.pg) == [(*first, 1)]
-    assert billing.run(month.pg, month.ch, *first)["corrected"] == 1 and plan_of() == ["ulo", "ulo"]
-    plans(month, "A1,2026-12-01,tiered,2026-12-15")   # a newer choice wins
-    assert billing.periods_to_run_again(month.pg) == [(*second, 1)]
+    changes(month, "A1,2026-11-30,ulo,2026-12-01")
+    assert billing.periods_to_run_again(month.pg) == [(*FIRST, 1)] == billing.periods_to_run_again(month.pg, "R1")
+    assert billing.periods_to_run_again(month.pg, "R2") == []
+    assert billing.run(month.pg, month.ch, *FIRST)["corrected"] == 1 and current(month, "plan") == ["ulo", "ulo"]
+    changes(month, "A1,2026-12-01,tiered,2026-12-15")   # a newer choice wins
+    assert billing.periods_to_run_again(month.pg) == [(*SECOND, 1)]
 
 
-def test_plan_changes_that_make_no_sense_are_refused(month):
-    for row, why in (("A9,2026-12-01,ulo,", "no such account"), ("A1,2026-12-01,cheap,", "unknown plan"), ("A1,2026-12-01,ulo,2026-12-01", "before the notice")):
-        with pytest.raises(SystemExit, match=why):
-            plans(month, row)
+def test_a_new_rate_class_and_net_metering_leave_older_bills_alone(month):
+    billing.run(month.pg, month.ch, *FIRST)
+    changes(month, "A1,2026-11-14,2026-12-15,gs_lt_50,tiered,", "A1,2026-12-01,2026-12-15,,,yes", columns="account,received,starts,rate_class,plan,net_metering")
+    billing.run(month.pg, month.ch, *SECOND)
+    assert current(month, "rate_class") == ["residential", "gs_lt_50"] and current(month, "plan") == ["tou", "tiered"]
+    assert [bool(x) for x in current(month, "net_metering")] == [False, True]
+    assert billing.run(month.pg, month.ch, *FIRST)["unchanged"] == 1 and billing.periods_to_run_again(month.pg) == []
+    # Cancelling the class change takes its plan with it.
+    [change] = [c for c in acc.detail(month.pg, "A1")["changes"] if c["field"] == "rate_class"]
+    acc.cancel_change(month.pg, "dana", "A1", change["change_id"])
+    assert billing.periods_to_run_again(month.pg) == [(*SECOND, 1)]
+    billing.run(month.pg, month.ch, *SECOND)
+    assert current(month, "rate_class") == ["residential"] * 2 and current(month, "plan") == ["tou"] * 2
+
+
+def test_changes_that_make_no_sense_are_refused(month):
+    pg, day = month.pg, date(2026, 12, 1)
+    for row, why in (("A9,2026-12-01,ulo,", "No such account"), ("A1,2026-12-01,cheap,", "can't choose"), ("A1,2026-12-01,market,", "can't choose"),
+                     ("A1,2026-12-01,ulo,2026-11-30", "before the notice"), ("A1,2026-12-01,,", "Choose what")):
+        with pytest.raises(Refused, match=why):
+            changes(month, "A1,2026-11-02,tiered,", row)   # the good row isn't saved either
+    for values, why in (({"rate_class": "gs_lt_50"}, "start date"), ({"rate_class": "gs_lt_50", "starts": day}, "Give the price plan"),
+                        ({"rate_class": "prices", "plan": "tou", "starts": day}, "Unknown rate class"), ({"net_metering": True}, "start date")):
+        with pytest.raises(Refused, match=why):
+            acc.change(pg, "dana", "A1", day, **values)
     month.bill()
-    with pytest.raises(SystemExit, match="plans command"):
-        accounts(month, "A1,R1,residential,ulo,2026-01-01,")
-    assert month.pg.execute("SELECT count(*) FROM plan_change").fetchone()[0] == 0
+    for row in ("A1,R1,residential,ulo,2026-01-01,", "A1,R1,gs_lt_50,tou,2026-01-01,"):
+        with pytest.raises(Refused, match="rewrite bills"):
+            accounts(month, row)
+    assert pg.execute("SELECT count(*) FROM account_change").fetchone()[0] == 0
+    acc.change(pg, "dana", "A1", day, day, rate_class="gs_50_4999", plan="market")
+    with pytest.raises(Refused, match="market prices"):
+        acc.change(pg, "dana", "A1", date(2026, 12, 2), plan="tou")
 
 
 def test_power_used_with_no_account(month):
@@ -405,3 +437,40 @@ def test_power_used_with_no_account(month):
     assert billing.without_account(month.pg, month.ch, START, date(2026, 12, 20)) == [gap(11, 13, "48.000", 1, "A1")]
     accounts(month, "A2,R1,residential,tou,2026-12-11,")
     assert billing.without_account(month.pg, month.ch, START, END) == []
+
+
+def test_accounts_over_the_web(month, monkeypatch):
+    from fastapi.testclient import TestClient
+    from openmdm import auth
+    from openmdm.api import app
+    monkeypatch.setenv("MDM_DATABASE", month.pg.info.dbname)
+    month.bill()
+    auth.set_password(month.pg, "dana", "correct horse battery")
+    web = TestClient(app)
+    new = {"account": "a2", "rate_class": "residential", "plan": "ulo", "first_day": "2026-12-15"}
+    for method, path in (("GET", "/api/accounts"), ("GET", "/api/accounts/A1"), ("POST", "/api/accounts"), ("POST", "/api/accounts/A1/move"),
+                         ("POST", "/api/accounts/A1/close"), ("POST", "/api/accounts/A1/changes"), ("DELETE", "/api/accounts/A1/changes/1"), ("GET", "/api/plan-start/2026-12-07")):
+        assert web.request(method, path, json={}).status_code == 401
+    web.post("/api/session", json={"username": "dana", "password": "correct horse battery"})
+    assert [a["account_id"] for a in web.get("/api/accounts?q=r1").json()] == ["A1"] and web.get("/api/accounts?q=zz").json() == []
+    assert web.get("/api/plan-start/2026-12-07").json() == {"starts": "2026-12-19"}
+
+    # A move that clashes changes nothing at all.
+    assert web.post("/api/accounts/A1/move", json={"last_day": "2026-12-15", "new": new}).status_code == 409
+    assert web.get("/api/accounts/A1").json()["active_to"] is None and web.get("/api/accounts/A2").status_code == 404
+    old = web.post("/api/accounts/A1/move", json={"last_day": "2026-12-14", "new": new}).json()
+    assert old["active_to"] == "2026-12-14" and [a["account_id"] for a in old["on_meter"]] == ["A2", "A1"]
+    assert old["out_of_date"] == [{"first": str(START), "last": str(END)}]
+    assert (old["log"][0]["author"], old["log"][0]["entry"]) == ("dana", "Closed on 2026-12-14")
+    month.bill()
+    assert web.get("/api/accounts/A1").json()["out_of_date"] == []
+    assert web.post("/api/accounts/A1/close", json={"last_day": None}).status_code == 409   # someone else lives there now
+    assert web.post("/api/accounts/A1/close", json={"last_day": "2025-12-31"}).status_code == 422
+    assert web.post("/api/accounts", json=new | {"meter": "R1"}).status_code == 409
+
+    a2 = web.post("/api/accounts/A2/changes", json={"received": "2026-12-20", "plan": "tiered"}).json()
+    [change] = a2["changes"]
+    assert (change["value"], change["starts_on"]) == ("tiered", "2027-01-06")
+    a2 = web.delete(f"/api/accounts/A2/changes/{change['change_id']}").json()
+    assert a2["changes"] == [] and len(a2["log"]) == 3
+    assert web.delete(f"/api/accounts/A2/changes/{change['change_id']}").status_code == 404

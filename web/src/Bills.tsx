@@ -8,16 +8,16 @@ type Run = {
 type Row = { bill_id: number; account_id: string; meter_id: string; rate_class: string; kwh: string; replaces: number | null; total: string; amount_due: string };
 type Line = { group: string; label: string; quantity: string; unit: string; rate: string; amount: string; from?: string; to?: string };
 type Net = { sent_kwh: string; lines: Line[]; earned: string; opening: string; applied: string; balance: string; expired?: string };
-type Bill = {
+export type Bill = {
   bill_id: number; account_id: string; period_start: string; period_end: string; replaces: number | null; replaced_by: number | null;
   total: string; amount_due: string; final: boolean;
   detail: { cancelled?: boolean; meter_id: string; rate_class: string; plan: string; kwh: string; kw: string; lines: Line[]; subtotal: string; hst: string; rebate: string; rates: [string, string][]; net_metering?: Net };
 };
 
-const CLASSES: Record<string, string> = { residential: "Residential", gs_lt_50: "Small business", gs_50_4999: "Business, 50 kW or more" };
-const PLANS: Record<string, string> = { tou: "Time-of-use", tiered: "Tiered", ulo: "Ultra-low overnight", market: "Market price" };
+export const CLASSES: Record<string, string> = { residential: "Residential", gs_lt_50: "Small business", gs_50_4999: "Business, 50 kW or more" };
+export const PLANS: Record<string, string> = { tou: "Time-of-use", tiered: "Tiered", ulo: "Ultra-low overnight", market: "Market price" };
 const GROUPS = [["electricity", "Electricity"], ["delivery", "Delivery"], ["regulatory", "Regulatory charges"]];
-const money = (v: string | number) => Number(v).toLocaleString("en-CA", { style: "currency", currency: "CAD" });
+export const money = (v: string | number) => Number(v).toLocaleString("en-CA", { style: "currency", currency: "CAD" });
 const amount = (v: string) => Number(v).toLocaleString("en-CA", { maximumFractionDigits: 3 });
 const count = (n: number, one: string) => `${n.toLocaleString("en-CA")} ${one}${n === 1 ? "" : "s"}`;
 
@@ -89,7 +89,7 @@ function NetMetering({ net }: { net: Net }) {
   );
 }
 
-function BillView({ bill, onOpen }: { bill: Bill; onOpen: (id: number) => void }) {
+export function BillView({ bill, onOpen }: { bill: Bill; onOpen: (id: number) => void }) {
   const d = bill.detail;
   return (
     <article className="review">

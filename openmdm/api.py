@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import auth, billing, db, review
+from . import accounts, auth, billing, db, review
 
 app = FastAPI(title="open-mdm", docs_url=None, redoc_url=None, openapi_url=None)
 COOKIE = "mdm_session"
@@ -145,6 +145,86 @@ def bill(user: User, pg: Pg, bill_id: int):
     out = dict(zip(BILL, row))
     closed = pg.execute("SELECT active_to FROM account WHERE account_id = %s", (out["account_id"],)).fetchone()[0]
     return out | {"final": closed == out["period_end"], "total": str(out["total"]), "amount_due": str(out["amount_due"]), "replaced_by": replaced_by and replaced_by[0]}
+
+
+def account_detail(pg, account):
+    out = accounts.detail(pg, account)
+    again = billing.periods_to_run_again(pg, out["meter_id"])
+    return out | {"out_of_date": [{"first": first, "last": last} for first, last, _ in again]}
+
+
+@app.get("/api/accounts")
+def account_search(user: User, pg: Pg, q: Annotated[str, Field(max_length=50)] = ""):
+    return accounts.search(pg, q.strip().upper())
+
+
+@app.get("/api/accounts/{account}")
+def account(user: User, pg: Pg, account: str):
+    return account_detail(pg, account)
+
+
+class Terms(BaseModel):
+    account: str = Field(max_length=50)
+    rate_class: str = Field(max_length=50)
+    plan: str = Field(max_length=50)
+    net_metering: bool = False
+    first_day: date
+
+
+class Opening(Terms):
+    meter: str = Field(max_length=50)
+
+
+class Move(BaseModel):
+    last_day: date
+    new: Terms | None = None
+
+
+class Closing(BaseModel):
+    last_day: date | None
+
+
+class Change(BaseModel):
+    received: date
+    starts: date | None = None
+    plan: str | None = Field(None, max_length=50)
+    rate_class: str | None = Field(None, max_length=50)
+    net_metering: bool | None = None
+
+
+@app.post("/api/accounts")
+def open_account(user: User, pg: Pg, body: Opening):
+    return account_detail(pg, accounts.open_account(pg, user, **body.model_dump()))
+
+
+@app.post("/api/accounts/{account}/move")
+def move(user: User, pg: Pg, account: str, body: Move):
+    accounts.move(pg, user, account, body.last_day, body.new and body.new.model_dump())
+    return account_detail(pg, account)
+
+
+@app.post("/api/accounts/{account}/close")
+def close_account(user: User, pg: Pg, account: str, body: Closing):
+    accounts.close(pg, user, account, body.last_day)
+    return account_detail(pg, account)
+
+
+@app.post("/api/accounts/{account}/changes")
+def change_account(user: User, pg: Pg, account: str, body: Change):
+    accounts.change(pg, user, account, **body.model_dump())
+    return account_detail(pg, account)
+
+
+@app.delete("/api/accounts/{account}/changes/{change_id}")
+def cancel_change(user: User, pg: Pg, account: str, change_id: int):
+    accounts.cancel_change(pg, user, account, change_id)
+    return account_detail(pg, account)
+
+
+@app.get("/api/plan-start/{received}")
+def plan_start(user: User, received: date):
+    """The latest a price plan choice can take to start, given when its notice arrived."""
+    return {"starts": accounts.plan_start(received)}
 
 
 DIST = Path(__file__).parent.parent / "web" / "dist"

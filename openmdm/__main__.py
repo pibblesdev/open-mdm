@@ -5,7 +5,7 @@ import sys
 import time
 from datetime import date, timedelta
 
-from . import auth, billing, db, load, vee
+from . import accounts, auth, billing, db, load, review, vee
 
 
 def say_what_to_run_again(pg):
@@ -24,7 +24,7 @@ def main():
     v.add_argument("end", type=date.fromisoformat, nargs="?")
     v.add_argument("--profile", default="strict")
     sub.add_parser("accounts", help="add or update accounts from a CSV").add_argument("file")
-    sub.add_parser("plans", help="record customers' price plan choices from a CSV").add_argument("file")
+    sub.add_parser("changes", help="record changes of price plan, rate class or net metering from a CSV").add_argument("file")
     sub.add_parser("prices", help="load hourly market prices from a CSV").add_argument("file")
     b = sub.add_parser("bill", help="bill every account for a period")
     b.add_argument("start", type=date.fromisoformat)
@@ -52,11 +52,11 @@ def main():
         for path in a.files:
             print(load.load_file(pg, ch, path), flush=True)
     elif a.command == "accounts":
-        print(db.register_accounts(pg, a.file), "accounts")
+        print(accounts.load_accounts(pg, a.file), "accounts")
         say_what_to_run_again(pg)
-    elif a.command == "plans":
-        for account, plan, starts in db.register_plans(pg, a.file, billing.plan_start):
-            print(f"{account}: {plan} from the first billing period starting on or after {starts}")
+    elif a.command == "changes":
+        for account, starts in accounts.load_changes(pg, a.file):
+            print(f"{account}: from the first billing period starting on or after {starts}")
         say_what_to_run_again(pg)
     elif a.command == "no-account":
         rows = billing.without_account(pg, ch, a.start, a.end)
@@ -81,4 +81,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except review.Refused as e:
+        raise SystemExit(e.message)

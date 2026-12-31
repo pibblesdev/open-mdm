@@ -64,14 +64,26 @@ CREATE TABLE IF NOT EXISTS account (
     active_to    date CHECK (active_to >= active_from)
 );
 ALTER TABLE account ADD COLUMN IF NOT EXISTS net_metering boolean NOT NULL DEFAULT false;   -- has an agreement
--- account.plan is the plan the account opened with. Later choices go here, and apply to billing periods starting on or after starts_on.
-CREATE TABLE IF NOT EXISTS plan_change (
+-- An account's row holds the terms it opened with. Later ones go here, and apply to billing periods starting on or after starts_on.
+CREATE TABLE IF NOT EXISTS account_change (
+    change_id    bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     account_id   text NOT NULL REFERENCES account,
-    received_on  date NOT NULL,                 -- when the customer's notice arrived
-    plan         text NOT NULL CHECK (plan IN ('tou', 'tiered', 'ulo')),
-    starts_on    date NOT NULL CHECK (starts_on > received_on),
-    PRIMARY KEY (account_id, received_on)
+    field        text NOT NULL CHECK (field IN ('rate_class', 'plan', 'net_metering')),
+    value        text NOT NULL,
+    received_on  date NOT NULL,                 -- when the notice was given
+    starts_on    date NOT NULL CHECK (starts_on >= received_on),
+    cancelled    boolean NOT NULL DEFAULT false
 );
+CREATE UNIQUE INDEX IF NOT EXISTS account_change_current ON account_change (account_id, field, received_on) WHERE NOT cancelled;
+CREATE TABLE IF NOT EXISTS account_log (
+    log_id      bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    account_id  text NOT NULL REFERENCES account,
+    at          timestamptz NOT NULL DEFAULT now(),
+    author      text NOT NULL,
+    entry       text NOT NULL
+);
+CREATE INDEX IF NOT EXISTS account_log_account ON account_log (account_id);
+CREATE INDEX IF NOT EXISTS account_meter ON account (meter_id);
 -- A meter has one account at a time. Checked at the end of a transaction, so a move can be saved in any order.
 CREATE EXTENSION IF NOT EXISTS btree_gist;
 DO $$ BEGIN

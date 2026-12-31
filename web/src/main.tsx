@@ -1,6 +1,7 @@
 import { type FormEvent, StrictMode, useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { api, ApiError, channelName, type Queue, type QueueItem, type Read, readPath, reasonHeld } from "./api";
+import { Accounts } from "./Accounts";
 import { Bills } from "./Bills";
 import { Review } from "./Review";
 import "./style.css";
@@ -95,25 +96,28 @@ function ReviewQueue({ onError }: { onError: (e: unknown) => void }) {
   );
 }
 
+type Page = "review" | "accounts" | "bills";
+
 function Workspace({ user, onSignOut }: { user: string; onSignOut: () => void }) {
-  const [page, setPage] = useState<"review" | "bills">("review");
+  const [page, setPage] = useState<Page>("review");
   const [error, setError] = useState("");
   const failed = useCallback((e: unknown) => {
     if (e instanceof ApiError && e.status === 401) onSignOut();
     else setError((e as Error).message);
   }, [onSignOut]);
-  const show = (next: "review" | "bills") => { setPage(next); setError(""); };
+  const show = (next: Page) => { setPage(next); setError(""); };
   return (
     <>
       <header className="top">
         <h1>open-mdm</h1>
         <button className="tab" aria-current={page === "review"} onClick={() => show("review")}>Review</button>
+        <button className="tab" aria-current={page === "accounts"} onClick={() => show("accounts")}>Accounts</button>
         <button className="tab" aria-current={page === "bills"} onClick={() => show("bills")}>Bills</button>
         <span className="grow" /><span className="who">{user}</span>
         <button onClick={() => api("/session", "DELETE").finally(onSignOut)}>Sign out</button>
       </header>
       {error && <p className="note banner" role="alert">{error}</p>}
-      {page === "review" ? <ReviewQueue onError={failed} /> : <Bills onError={failed} />}
+      {page === "review" ? <ReviewQueue onError={failed} /> : page === "accounts" ? <Accounts onError={failed} /> : <Bills onError={failed} />}
     </>
   );
 }

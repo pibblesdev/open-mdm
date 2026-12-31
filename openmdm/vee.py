@@ -183,6 +183,11 @@ def easter(year):
     return date(year, month, day + 1)
 
 
+def civic_holiday(year):
+    first = date(year, 8, 1)
+    return first + timedelta(days=-first.weekday() % 7)
+
+
 def holidays(year):
     """Ontario public holidays, which are estimated as Sundays."""
     def monday(month, nth):

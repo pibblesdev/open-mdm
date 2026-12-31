@@ -105,6 +105,12 @@ td input[aria-invalid="true"] { border-color: var(--held); }
   section { padding: 16px; }
 }
 
+.panel { display: grid; gap: 16px; padding: 16px; background: var(--surface); border-radius: 6px; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; align-items: start; }
+.fields label { display: grid; gap: 4px; }
+.fields .check { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; }
+.back { padding-bottom: 16px; }
+code { user-select: all; }
 .dates { display: block; font-size: 0.85em; }
 .narrow { display: none; }
 @media (max-width: 600px) {
@@ -112,4 +118,9 @@ td input[aria-invalid="true"] { border-color: var(--held); }
   .charges .narrow { display: block; }
   .charges tr { display: flex; }
   .charges tr > :first-child { flex: 1; }
+}
+@media (max-width: 480px) {
+  .top h1 { display: none; }
+  .top { gap: 4px; }
+  .top button { white-space: nowrap; }
 }
