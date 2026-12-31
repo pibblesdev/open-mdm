@@ -162,6 +162,12 @@ SELECT {profile:String}, {d:Date}, meter_id, channel, {run:UInt64}, {version:UIn
        arrayMap(b -> if(b AND usable, how, ''), bad),
        fail
 FROM joined
+-- Never overwrite a person's decision, unless a newer file has replaced the read it was about.
+WHERE (meter_id, channel, load_id) NOT IN (
+    SELECT meter_id, channel, load_id FROM (
+        SELECT meter_id, channel, load_id, author FROM vee_block
+        WHERE profile = {profile:String} AND read_date = {d:Date}
+        ORDER BY run_id DESC LIMIT 1 BY meter_id, channel) WHERE author != '')
 """
 
 CURRENT = """(SELECT * FROM vee_block WHERE profile = {profile:String} AND read_date BETWEEN {a:Date} AND {b:Date}

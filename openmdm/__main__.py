@@ -1,8 +1,9 @@
 import argparse
+import getpass
 import time
 from datetime import date, timedelta
 
-from . import db, load, vee
+from . import auth, db, load, vee
 
 
 def main():
@@ -15,7 +16,15 @@ def main():
     v.add_argument("start", type=date.fromisoformat)
     v.add_argument("end", type=date.fromisoformat, nargs="?")
     v.add_argument("--profile", default="strict")
+    sub.add_parser("user", help="add a user, or change their password").add_argument("username")
+    s = sub.add_parser("serve", help="run the web interface")
+    s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--port", type=int, default=8000)
     a = p.parse_args()
+
+    if a.command == "serve":
+        import uvicorn
+        return uvicorn.run("openmdm.api:app", host=a.host, port=a.port)
 
     pg, ch = db.postgres(), db.clickhouse()
     if a.command == "init":
@@ -25,6 +34,11 @@ def main():
     elif a.command == "load":
         for path in a.files:
             print(load.load_file(pg, ch, path), flush=True)
+    elif a.command == "user":
+        password = getpass.getpass("New password: ")
+        if len(password) < 12 or password != getpass.getpass("Repeat it: "):
+            raise SystemExit("Passwords must match and have at least 12 characters")
+        auth.set_password(pg, a.username, password)
     else:
         d = a.start
         while d <= (a.end or a.start):

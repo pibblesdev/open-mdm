@@ -37,3 +37,12 @@ CREATE TABLE IF NOT EXISTS vee_run (
     started_at  timestamptz NOT NULL DEFAULT now(),
     FOREIGN KEY (profile, version) REFERENCES vee_profile
 );
+CREATE TABLE IF NOT EXISTS app_user (
+    username       text PRIMARY KEY,
+    password_hash  text NOT NULL
+);
+CREATE TABLE IF NOT EXISTS app_session (
+    token_hash  text PRIMARY KEY,
+    username    text NOT NULL REFERENCES app_user ON DELETE CASCADE,
+    expires_at  timestamptz NOT NULL
+);

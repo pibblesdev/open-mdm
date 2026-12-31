@@ -34,7 +34,8 @@ CREATE TABLE IF NOT EXISTS meter_channel (
 
 -- status: VAL validated, EST estimated, NVE needs verification or editing,
 --         NE waiting for the next read. Only VAL and EST may be billed.
--- method: ESB like-day estimate, ESC like-day estimate scaled to the register.
+-- method: ESB like-day estimate, ESC like-day estimate scaled to the register,
+--         VER verified by a person, EDT edited by a person.
 -- fail bits: 1 spike, 2 sum check, 4 missing, 8 negative, 16 zero run,
 --            32 kVARh without kWh, 64 maximum demand, 256 zeros for many days.
 --            (1, 2 and 64 match the IESO codes; the others are our own.)
@@ -56,6 +57,10 @@ CREATE TABLE IF NOT EXISTS vee_block (
     created_at       DateTime DEFAULT now()
 ) ENGINE = MergeTree PARTITION BY toYYYYMM(read_date)
 ORDER BY (profile, read_date, meter_id, channel, run_id) SETTINGS index_granularity = 1024;
+
+-- Set only when a person made this version.
+ALTER TABLE vee_block ADD COLUMN IF NOT EXISTS author String;
+ALTER TABLE vee_block ADD COLUMN IF NOT EXISTS reason String;
 
 -- Current validated intervals, one row each:
 --   SELECT * FROM intervals(profile='strict', from='2026-12-01', to='2026-12-02')
