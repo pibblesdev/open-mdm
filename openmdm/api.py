@@ -132,7 +132,8 @@ def bill(user: User, pg: Pg, bill_id: int):
         raise HTTPException(404, "No such bill")
     replaced_by = pg.execute("SELECT bill_id FROM bill WHERE replaces = %s", (bill_id,)).fetchone()
     out = dict(zip(BILL, row))
-    return out | {"total": str(out["total"]), "amount_due": str(out["amount_due"]), "replaced_by": replaced_by and replaced_by[0]}
+    closed = pg.execute("SELECT active_to FROM account WHERE account_id = %s", (out["account_id"],)).fetchone()[0]
+    return out | {"final": closed == out["period_end"], "total": str(out["total"]), "amount_due": str(out["amount_due"]), "replaced_by": replaced_by and replaced_by[0]}
 
 
 DIST = Path(__file__).parent.parent / "web" / "dist"

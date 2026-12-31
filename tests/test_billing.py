@@ -4,7 +4,7 @@ from decimal import Decimal as D
 
 import pytest
 
-from openmdm import billing, vee
+from openmdm import billing, db, vee
 from test_vee import DAY, FLAT, mdm, put   # noqa: F401
 
 PRICES = json.loads((billing.TARIFFS / "ontario-rpp-2026-11.json").read_text())
@@ -218,13 +218,65 @@ def test_other_reasons_to_hold(month):
     pg.execute("INSERT INTO account VALUES ('A2', 'R2', 'residential', 'tou', '2026-01-01', NULL, false)")
     pg.execute("UPDATE account SET plan = 'market' WHERE account_id = 'A1'")
     assert month.bill()["held"] == {"Market prices are missing for some hours": 1, "Some days have no reads": 1}
-    pg.execute("UPDATE account SET plan = 'tou', active_from = '2026-12-05' WHERE account_id = 'A1'")
-    assert month.bill()["held"]["Account opened or closed during the period"] == 1
-    pg.execute("UPDATE account SET active_from = '2026-01-01'")
+    pg.execute("UPDATE account SET plan = 'tou'")
     assert month.bill()["billed"] == 1
     assert billing.run(pg, month.ch, START, END - DAY)["held"]["Already billed for part of this period"] == 1
     with pytest.raises(SystemExit, match="prices cover 2026-10-15 to 2026-10-31"):
         billing.run(pg, month.ch, date(2026, 10, 15), date(2026, 11, 14))
+
+
+def accounts(month, *rows):
+    path = month.tmp / "accounts.csv"
+    path.write_text("\n".join(["account,meter,rate_class,plan,active_from,active_to", *rows]))
+    return db.register_accounts(month.pg, path)
+
+
+MOVED = ("A1,R1,residential,tou,2026-01-01,2026-12-14", "A2,R1,residential,tiered,2026-12-15,")
+
+
+def test_a_move_splits_the_period_between_both_customers(month):
+    accounts(month, *MOVED)
+    assert month.bill()["billed"] == 2
+    old, new = month.pg.execute("SELECT period_start, period_end, detail FROM bill ORDER BY account_id").fetchall()
+    assert (old[0], old[1]) == (START, date(2026, 12, 14)) and (new[0], new[1]) == (date(2026, 12, 15), END)
+    assert old[2]["kwh"] == new[2]["kwh"] == "336.000"
+    for bill in (old, new):   # half the period each, so half the monthly charge, with no dates needed
+        assert find(bill[2]["lines"], "Service charge") == [("0.5", "37.67", "18.84", None, None)]
+    assert find(new[2]["lines"], "Tier 1")[0][0] == "336"
+    assert month.ch.command("SELECT count() FROM bill_read") == 28
+    assert billing.periods_to_run_again(month.pg) == []
+
+
+def test_late_notice_of_a_move_corrects_the_bill(month):
+    month.bill()
+    [full] = month.pg.execute("SELECT total FROM bill").fetchone()
+    accounts(month, *reversed(MOVED))   # the order in the file doesn't matter
+    assert billing.periods_to_run_again(month.pg) == [(START, END, 2)]
+    result = month.bill()
+    assert (result["corrected"], result["billed"]) == (1, 1)
+    first, last, total, due = month.pg.execute("SELECT period_start, period_end, total, amount_due FROM bill WHERE replaces IS NOT NULL").fetchone()
+    assert (first, last) == (START, date(2026, 12, 14)) and due == total - full < 0
+    assert billing.periods_to_run_again(month.pg) == [] and month.bill()["unchanged"] == 2
+
+
+def test_a_bill_is_cancelled_if_the_account_had_already_closed(month):
+    month.bill()
+    accounts(month, "A1,R1,residential,tou,2026-01-01,2026-11-30")
+    assert billing.periods_to_run_again(month.pg) == [(START, END, 1)]
+    assert month.bill()["corrected"] == 1
+    total, due, detail = month.pg.execute("SELECT total, amount_due, detail FROM bill WHERE replaces IS NOT NULL").fetchone()
+    assert total == 0 and due == -month.pg.execute("SELECT total FROM bill WHERE replaces IS NULL").fetchone()[0] and detail["cancelled"]
+    assert (month.bill()["corrected"], month.bill()["unchanged"]) == (0, 1)
+    assert billing.periods_to_run_again(month.pg) == []
+    accounts(month, "A1,R1,residential,tou,2026-01-01,")   # a mistake: put it back
+    assert month.bill()["corrected"] == 1
+    assert month.pg.execute("SELECT sum(amount_due) FROM bill").fetchone()[0] == -due
+
+
+def test_two_accounts_cannot_have_a_meter_on_the_same_day(month):
+    with pytest.raises(SystemExit, match="same meter on the same days"):
+        accounts(month, "A1,R1,residential,tou,2026-01-01,2026-12-15", "A2,R1,residential,tou,2026-12-15,")
+    assert month.pg.execute("SELECT count(*) FROM account").fetchone()[0] == 1
 
 
 def test_market_price_is_weighted_by_hour(month):
@@ -293,5 +345,5 @@ def test_bills_over_the_web(month, monkeypatch):
     [row] = web.get(f"/api/bill-runs/{run['bill_run_id']}/bills?q=r1").json()
     assert web.get(f"/api/bill-runs/{run['bill_run_id']}/bills?q=zz").json() == []
     bill = web.get(f"/api/bills/{row['bill_id']}").json()
-    assert bill["total"] == row["total"] == run["amount_due"] and bill["replaced_by"] is None
+    assert bill["total"] == row["total"] == run["amount_due"] and bill["replaced_by"] is None and not bill["final"]
     assert web.get("/api/bills/999").status_code == 404

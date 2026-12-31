@@ -42,6 +42,8 @@ def main():
             print(load.load_file(pg, ch, path), flush=True)
     elif a.command == "accounts":
         print(db.register_accounts(pg, a.file), "accounts")
+        for first, last, n in billing.periods_to_run_again(pg):
+            print(f"{n} accounts changed in a period already billed. Run it again: bill {first} {last}")
     elif a.command == "prices":
         print(db.load_prices(pg, a.file), "hourly prices")
     elif a.command == "bill":

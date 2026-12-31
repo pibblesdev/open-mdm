@@ -249,11 +249,13 @@ WITH
     FROM per_version AS v INNER JOIN price_hours AS p ON p.read_date = v.read_date
     GROUP BY read_date, meter_id, channel
   )
-SELECT meter_id, part, countIf(channel = 'KWH_DEL') AS days, countIf(NOT x.1) AS unfinished,
-       maxIf(x.3, channel = 'KWH_DEL') AS kw, countIf(channel = 'KWH_DEL' AND read_date = {b:Date} AND x.7) > 0 AS actual_reading,
+SELECT account_id, part, countIf(channel = 'KWH_DEL') AS days, countIf(NOT x.1) AS unfinished,
+       maxIf(x.3, channel = 'KWH_DEL') AS kw, countIf(channel = 'KWH_DEL' AND read_date = last_day AND x.7) > 0 AS actual_reading,
        (sumIf(x.2, channel = 'KWH_DEL'), sumForEachIf(x.4, channel = 'KWH_DEL'), sumForEachIf(x.5, channel = 'KWH_DEL'), sumIf(x.6, channel = 'KWH_DEL')) AS used,
        (sumIf(x.2, channel = 'KWH_REC'), sumForEachIf(x.4, channel = 'KWH_REC'), sumForEachIf(x.5, channel = 'KWH_REC'), sumIf(x.6, channel = 'KWH_REC')) AS sent
-FROM per_day GROUP BY meter_id, part ORDER BY meter_id, part
+FROM per_day INNER JOIN account_days USING (meter_id)
+WHERE read_date BETWEEN first_day AND last_day
+GROUP BY account_id, part ORDER BY account_id, part
 """
 
 
@@ -294,7 +296,8 @@ def _amounts(kwh, tou, ulo, market_cost):
             **{f"ulo_{k}": v for k, v in zip(ULO, ulo or [Decimal(0)] * 4)}}
 
 
-def _usage(pg, ch, profile, parts):
+def _usage(pg, ch, profile, parts, accounts):
+    """Usage by account and part of the period, counting only the days each account was open."""
     start, end = parts[0]["start"], parts[-1]["end"]
     market = {(d, h): p for d, h, p in pg.execute("SELECT * FROM market_price WHERE price_date BETWEEN %s AND %s", (start, end))}
     rows = []
@@ -306,9 +309,13 @@ def _usage(pg, ch, profile, parts):
     ch.command("DROP TEMPORARY TABLE IF EXISTS price_hours")
     ch.command("CREATE TEMPORARY TABLE price_hours (read_date Date, part UInt8, tou Array(UInt8), ulo Array(UInt8), price Array(Decimal(18, 6)))")
     ch.insert("price_hours", rows, column_names=["read_date", "part", "tou", "ulo", "price"])
+    ch.command("DROP TEMPORARY TABLE IF EXISTS account_days")
+    ch.command("CREATE TEMPORARY TABLE account_days (account_id String, meter_id String, first_day Date, last_day Date)")
+    if accounts:
+        ch.insert("account_days", [(a.id, a.meter, a.first, a.last) for a in accounts], column_names=["account_id", "meter_id", "first_day", "last_day"])
     out = {}
-    for meter, part, days, unfinished, kw, actual, used, sent in ch.query(USAGE, parameters={"profile": profile, "a": start, "b": end}).result_rows:
-        u = out.setdefault(meter, {"days": 0, "unfinished": 0, "kw": Decimal(0), "actual": False, "parts": {}})
+    for account, part, days, unfinished, kw, actual, used, sent in ch.query(USAGE, parameters={"profile": profile, "a": start, "b": end}).result_rows:
+        u = out.setdefault(account, {"days": 0, "unfinished": 0, "kw": Decimal(0), "actual": False, "parts": {}})
         u["days"] += days
         u["unfinished"] += unfinished
         u["kw"] = max(u["kw"], Decimal(kw))
@@ -317,73 +324,103 @@ def _usage(pg, ch, profile, parts):
     return out, len(market) == 24 * len(rows)
 
 
+class _Account:
+    """An account, and the days of the billing period it was open."""
+    def __init__(self, row, start, end):
+        self.id, self.meter, self.rate_class, self.plan, opened, closed, self.net_metering = row
+        self.first, self.last = max(start, opened), min(end, closed or end)
+        self.final = closed == self.last
+
+
+CANCELLED = {"cancelled": True, "lines": [], "subtotal": "0", "hst": "0", "rebate": "0", "total": "0", "kwh": "0", "kw": "0", "rates": []}
+CURRENT = "NOT EXISTS (SELECT 1 FROM bill n WHERE n.replaces = b.bill_id)"
+
+
 def run(pg, ch, start, end, profile="strict"):
+    """Bill every account for the days it was open between start and end. Running a period again corrects its bills."""
     with exclusive(pg):
-        parts, months = _parts(pg, start, end), billing_months(start, end)
-        length = (end - start).days + 1
-        usage, have_market = _usage(pg, ch, profile, parts)
+        parts, length = _parts(pg, start, end), (end - start).days + 1
+        accounts = [_Account(row, start, end) for row in pg.execute(
+            "SELECT account_id, meter_id, rate_class, plan, active_from, active_to, net_metering FROM account "
+            "WHERE active_from <= %s AND (active_to IS NULL OR active_to >= %s) ORDER BY account_id", (end, start))]
+        usage, have_market = _usage(pg, ch, profile, parts, accounts)
         run_id = pg.execute("INSERT INTO bill_run (period_start, period_end, profile) VALUES (%s, %s, %s) RETURNING bill_run_id",
                             (start, end, profile)).fetchone()[0]
-        previous = {a: (bid, s, e, detail, total) for a, bid, s, e, detail, total in pg.execute(
-            "SELECT account_id, bill_id, period_start, period_end, detail, total FROM bill b "
-            "WHERE period_start <= %s AND period_end >= %s AND NOT EXISTS (SELECT 1 FROM bill n WHERE n.replaces = b.bill_id)",
-            (end, start))}
+        previous, others = {}, {}
+        for account, bill_id, first, last, detail, total, same_period in pg.execute(f"""
+                SELECT account_id, bill_id, b.period_start, b.period_end, detail, total, (r.period_start, r.period_end) = (%s, %s)
+                FROM bill b JOIN bill_run r USING (bill_run_id)
+                WHERE b.period_start <= %s AND b.period_end >= %s AND {CURRENT}""", (start, end, end, start)):
+            if same_period:
+                previous[account] = (bill_id, first, last, detail, total)
+            elif "cancelled" not in detail:
+                others.setdefault(account, []).append((first, last))
         # The bill before this one, which holds the opening net metering balance.
-        before = {a: (e, net) for a, e, net in pg.execute("""
+        before = {a: (e, net) for a, e, net in pg.execute(f"""
             SELECT DISTINCT ON (account_id) account_id, period_end, detail->'net_metering' FROM bill b
-            WHERE period_end < %s AND NOT EXISTS (SELECT 1 FROM bill n WHERE n.replaces = b.bill_id)
+            WHERE period_end < %s AND NOT detail ? 'cancelled' AND {CURRENT}
             ORDER BY account_id, period_end DESC""", (start,))}
-        bills, holds, meters = [], [], []
-        accounts = pg.execute("SELECT account_id, meter_id, rate_class, plan, active_from, active_to, net_metering FROM account "
-                              "WHERE active_from <= %s AND (active_to IS NULL OR active_to >= %s) ORDER BY account_id",
-                              (end, start)).fetchall()
-        for account, meter, rate_class, plan, opened, closed, net_metering in accounts:
-            u, old = usage.get(meter), previous.get(account)
-            if old and (old[1], old[2]) != (start, end):
+        bills, holds = [], []
+
+        def save(account, first, last, detail):
+            old, total = previous.get(account), Decimal(detail["total"])
+            if not old or old[1:4] != (first, last, detail):
+                bills.append((run_id, account, first, last, old and old[0], json.dumps(detail), total, total - (old[4] if old else 0)))
+
+        for a in accounts:
+            u, days = usage.get(a.id), (a.last - a.first).days + 1
+            if any(first <= a.last and last >= a.first for first, last in others.get(a.id, [])):
                 reason = "Already billed for part of this period"
-            elif opened > start or (closed and closed < end):
-                reason = "Account opened or closed during the period"
-            elif any(rate_class not in p["rates"] for p in parts):
+            elif any(a.rate_class not in p["rates"] for p in parts if p["start"] <= a.last and p["end"] >= a.first):
                 reason = "No rates cover the whole period"
-            elif not u or u["days"] < length:
+            elif not u or u["days"] < days:
                 reason = "Some days have no reads"
             elif u["unfinished"]:
                 reason = "Reads still need review"
-            elif not net_metering and any(p["sent"]["kwh"] for p in u["parts"].values()):
+            elif not a.net_metering and any(p["sent"]["kwh"] for p in u["parts"].values()):
                 reason = "Sends power to the grid without a net metering agreement"
-            elif net_metering and account in before and before[account][0] != start - DAY:
+            elif a.net_metering and a.id in before and before[a.id][0] != a.first - DAY:
                 reason = "The period before this one must be billed first"
-            elif plan == "market" and not have_market:
+            elif a.plan == "market" and not have_market:
                 reason = "Market prices are missing for some hours"
             else:
                 reason = None
             if reason:
-                holds.append((run_id, account, reason))
+                holds.append((run_id, a.id, reason))
                 continue
-            mine = [{**p, **u["parts"][n], "tariff": p["rates"][rate_class], "prices": p["rates"]["prices"]} for n, p in enumerate(parts)]
-            last = (before[account][1] or {}) if net_metering and account in before else {}
-            detail = calculate(mine, plan, months, u["kw"], Decimal(last.get("balance", 0)) if net_metering else None)
-            if net_metering:
-                since = last.get("since")
-                close_credit(detail, start, end, since and date.fromisoformat(since), u["actual"], closed == end)
+            mine = []
+            for n, p in enumerate(parts):
+                first, last = max(p["start"], a.first), min(p["end"], a.last)
+                if first <= last:
+                    mine.append({**p, **u["parts"][n], "start": first, "end": last, "days": (last - first).days + 1,
+                                 "tariff": p["rates"][a.rate_class], "prices": p["rates"]["prices"]})
+            # Part of a period is charged by its share of the days, so a move costs both customers one period between them.
+            months = billing_months(start, end) * days / length
+            last_net = (before[a.id][1] or {}) if a.net_metering and a.id in before else {}
+            detail = calculate(mine, a.plan, months, u["kw"], Decimal(last_net.get("balance", 0)) if a.net_metering else None)
+            if a.net_metering:
+                since = last_net.get("since")
+                close_credit(detail, a.first, a.last, since and date.fromisoformat(since), u["actual"], a.final)
             versions = dict.fromkeys((t["code"], t["effective_from"]) for p in mine for t in (p["tariff"], p["prices"]))
-            detail |= {"plan": plan, "rate_class": rate_class, "meter_id": meter, "kwh": str(sum(p["used"]["kwh"] for p in mine)),
+            detail |= {"plan": a.plan, "rate_class": a.rate_class, "meter_id": a.meter, "kwh": str(sum(p["used"]["kwh"] for p in mine)),
                        "kw": str(u["kw"]), "rates": [list(v) for v in versions]}
-            if old and old[3] == detail:
-                continue
-            total = Decimal(detail["total"])
-            bills.append((run_id, account, start, end, old and old[0], json.dumps(detail), total, total - (old[4] if old else 0)))
-            meters.append(meter)
+            save(a.id, a.first, a.last, detail)
 
-        ch.command("DROP TEMPORARY TABLE IF EXISTS billed_meter")
-        ch.command("CREATE TEMPORARY TABLE billed_meter (meter_id String)")
-        if meters:
-            ch.insert("billed_meter", [[m] for m in meters], column_names=["meter_id"])
+        # Billed earlier, but it turns out the account wasn't open at all in this period.
+        for account in previous.keys() - {a.id for a in accounts}:
+            _, first, last, detail, _ = previous[account]
+            save(account, first, last, CANCELLED | {k: detail[k] for k in ("plan", "rate_class", "meter_id")})
+
+        ch.command("DROP TEMPORARY TABLE IF EXISTS billed")
+        ch.command("CREATE TEMPORARY TABLE billed (account_id String)")
+        if bills:
+            ch.insert("billed", [[b[1]] for b in bills], column_names=["account_id"])
         ch.command("""
             INSERT INTO bill_read
-            SELECT {run:UInt64}, meter_id, channel, read_date, max(run_id) FROM vee_block
+            SELECT {run:UInt64}, meter_id, channel, read_date, max(run_id)
+            FROM vee_block INNER JOIN (SELECT * FROM account_days WHERE account_id IN (SELECT account_id FROM billed)) AS d USING (meter_id)
             WHERE profile = {profile:String} AND read_date BETWEEN {a:Date} AND {b:Date} AND channel IN ('KWH_DEL', 'KWH_REC')
-              AND meter_id IN (SELECT meter_id FROM billed_meter)
+              AND read_date BETWEEN first_day AND last_day
             GROUP BY meter_id, channel, read_date""", parameters={"run": run_id, "profile": profile, "a": start, "b": end})
         with pg.transaction(), pg.cursor() as cur:
             with cur.copy("COPY bill (bill_run_id, account_id, period_start, period_end, replaces, detail, total, amount_due) "
@@ -401,8 +438,25 @@ def run(pg, ch, start, end, profile="strict"):
     reasons = {}
     for _, _, reason in holds:
         reasons[reason] = reasons.get(reason, 0) + 1
+    cancelled = len(previous.keys() - {a.id for a in accounts})
     return {"run": run_id, "accounts": len(accounts), "billed": sum(b[4] is None for b in bills),
-            "corrected": sum(b[4] is not None for b in bills), "unchanged": len(accounts) - len(bills) - len(holds),
+            "corrected": sum(b[4] is not None for b in bills), "unchanged": len(accounts) + cancelled - len(bills) - len(holds),
             "amount_due": str(sum((b[7] for b in bills), Decimal(0))), "held": reasons,
             **({"next_bills_to_run_again": stale[0], "starting": str(stale[1])} if stale[0] else {})}
 
+
+
+def periods_to_run_again(pg):
+    """Periods already billed whose bills no longer fit the days their accounts were open, such as after late notice of a move."""
+    return pg.execute(f"""
+        WITH period AS (SELECT DISTINCT period_start AS first, period_end AS last FROM bill_run),
+             present AS (SELECT b.*, r.period_start AS first, r.period_end AS last, detail ? 'cancelled' AS cancelled
+                         FROM bill b JOIN bill_run r USING (bill_run_id) WHERE {CURRENT}),
+             held AS (SELECT DISTINCT account_id, period_start AS first, period_end AS last FROM bill_hold JOIN bill_run USING (bill_run_id))
+        SELECT p.first, p.last, count(*) FROM period p CROSS JOIN account a
+        LEFT JOIN present b ON (b.account_id, b.first, b.last) = (a.account_id, p.first, p.last)
+        LEFT JOIN held h ON (h.account_id, h.first, h.last) = (a.account_id, p.first, p.last)
+        WHERE CASE WHEN a.active_from > p.last OR a.active_to < p.first THEN NOT b.cancelled
+                   WHEN b.bill_id IS NULL THEN h.account_id IS NULL
+                   ELSE b.cancelled OR (b.period_start, b.period_end) <> (greatest(a.active_from, p.first), least(a.active_to, p.last)) END
+        GROUP BY 1, 2 ORDER BY 1, 2""").fetchall()

@@ -49,6 +49,9 @@ It only listens on this machine. To let others in, put it behind HTTPS and set `
 - Bills are never changed. Billing a period again creates a correction for any account whose reads or rates changed,
   and `bill_read` records which version of each read was used. An account that can't be billed correctly is held with a reason.
 - A period can cross rate and season changes: each hour of use gets the rate in force that day.
+- To record a move, load an accounts CSV that closes the old account and opens the new one the next day. Each is billed only for
+  its own days. If the period was already billed, the command says which one to run again: that corrects the old customer's
+  bill, or cancels it if the account had already closed. A meter can't have two accounts on the same day.
 - Net metering follows [O. Reg. 541/05](https://www.ontario.ca/laws/regulation/050541), section 8. Credits cover usage charges but not
   fixed ones, carry forward, and expire after 12 months. If a correction changes the balance carried forward, the run says which
   period to bill again.
@@ -62,11 +65,12 @@ It only listens on this machine. To let others in, put it behind HTTPS and set `
   and transformer multipliers are not supported yet.
 - When a meter is silent for several days in a row, those days are estimated without register scaling.
 - All days are 24 hours at UTC-5.
-- Billing doesn't yet handle retailer contracts, Class A customers, EV charging station rates, single-register net meters, or moves
-  partway through a period.
+- Billing doesn't yet handle retailer contracts, Class A customers, EV charging station rates, single-register net meters, or
+  a change of plan or rate class partway through a period. Power used while a meter has no account isn't reported.
   The included delivery rates end on December 31, 2027, and electricity prices run from November 1, 2026 to October 31, 2027.
 - These billing rules are our assumptions and need a utility's confirmation:
-  - 28 to 33 days counts as one month, and other periods are prorated by 30 days.
+  - 28 to 33 days counts as one month, and other periods are prorated by 30 days. An account open for part of a period pays
+    monthly and demand charges, and gets a tier limit, for its share of the days.
   - When a rate changes partway, monthly and demand charges are shared by days, and demand is the whole period's peak. Tier limits
     are weighted by days, then shared in proportion to use. If the rebate changes, the subtotal is shared by each part's charges.
   - Demand is the highest single interval in kW, not kVA.

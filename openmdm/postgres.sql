@@ -64,6 +64,14 @@ CREATE TABLE IF NOT EXISTS account (
     active_to    date CHECK (active_to >= active_from)
 );
 ALTER TABLE account ADD COLUMN IF NOT EXISTS net_metering boolean NOT NULL DEFAULT false;   -- has an agreement
+-- A meter has one account at a time. Checked at the end of a transaction, so a move can be saved in any order.
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'one_account_at_a_time' AND conrelid = 'account'::regclass) THEN
+        ALTER TABLE account ADD CONSTRAINT one_account_at_a_time
+            EXCLUDE USING gist (meter_id WITH =, daterange(active_from, active_to, '[]') WITH &&) DEFERRABLE INITIALLY DEFERRED;
+    END IF;
+END $$;
 CREATE TABLE IF NOT EXISTS market_price (
     price_date  date NOT NULL,
     hour        int  NOT NULL CHECK (hour BETWEEN 0 AND 23),   -- hour of the read day, UTC-5

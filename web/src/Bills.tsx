@@ -10,8 +10,8 @@ type Line = { group: string; label: string; quantity: string; unit: string; rate
 type Net = { sent_kwh: string; lines: Line[]; earned: string; opening: string; applied: string; balance: string; expired?: string };
 type Bill = {
   bill_id: number; account_id: string; period_start: string; period_end: string; replaces: number | null; replaced_by: number | null;
-  total: string; amount_due: string;
-  detail: { meter_id: string; rate_class: string; plan: string; kwh: string; kw: string; lines: Line[]; subtotal: string; hst: string; rebate: string; rates: [string, string][]; net_metering?: Net };
+  total: string; amount_due: string; final: boolean;
+  detail: { cancelled?: boolean; meter_id: string; rate_class: string; plan: string; kwh: string; kw: string; lines: Line[]; subtotal: string; hst: string; rebate: string; rates: [string, string][]; net_metering?: Net };
 };
 
 const CLASSES: Record<string, string> = { residential: "Residential", gs_lt_50: "Small business", gs_50_4999: "Business, 50 kW or more" };
@@ -64,6 +64,8 @@ function BillView({ bill, onOpen }: { bill: Bill; onOpen: (id: number) => void }
         <h2>{bill.account_id}</h2>
         <p>{bill.period_start} to {bill.period_end}. {CLASSES[d.rate_class] ?? d.rate_class}, {PLANS[d.plan]}. Meter {d.meter_id}.</p>
       </header>
+      {bill.final && !d.cancelled && <p className="note">Final bill. The account closed on {bill.period_end}.</p>}
+      {d.cancelled && <p className="note">Cancelled. The account wasn't open during this period.</p>}
       {bill.replaced_by && <p className="note">This bill was corrected. <button onClick={() => onOpen(bill.replaced_by!)}>Open the correction</button></p>}
       {bill.replaces && <p className="note">This corrects an earlier bill. <button onClick={() => onOpen(bill.replaces!)}>Open the earlier bill</button></p>}
       <dl className="facts">
@@ -73,7 +75,7 @@ function BillView({ bill, onOpen }: { bill: Bill; onOpen: (id: number) => void }
         {d.net_metering && <div><dt>Sent to the grid</dt><dd>{amount(d.net_metering.sent_kwh)} kWh</dd></div>}
         <div><dt>Highest demand</dt><dd>{amount(d.kw)} kW</dd></div>
       </dl>
-      <div className="table tall charges">
+      {!d.cancelled && <div className="table tall charges">
         <table>
           <thead><tr><th>Charge</th><th className="n wide">Quantity</th><th className="n wide">Rate</th><th className="n">Amount</th></tr></thead>
           {GROUPS.map(([key, name]) => {
@@ -94,9 +96,9 @@ function BillView({ bill, onOpen }: { bill: Bill; onOpen: (id: number) => void }
             <tr className="group"><th colSpan={3}>Total</th><th className="n">{money(bill.total)}</th></tr>
           </tbody>
         </table>
-      </div>
+      </div>}
       {d.net_metering && <NetMetering net={d.net_metering} />}
-      <p className="muted">Rates used: {d.rates.map(([code, from]) => `${code} from ${from}`).join(", ")}.</p>
+      {!d.cancelled && <p className="muted">Rates used: {d.rates.map(([code, from]) => `${code} from ${from}`).join(", ")}.</p>}
     </article>
   );
 }
