@@ -6,11 +6,12 @@ type Run = {
   amount_due: string; held: { reason: string; accounts: number }[];
 };
 type Row = { bill_id: number; account_id: string; meter_id: string; rate_class: string; kwh: string; replaces: number | null; total: string; amount_due: string };
-type Line = { group: string; label: string; quantity: string; unit: string; rate: string; amount: string };
+type Line = { group: string; label: string; quantity: string; unit: string; rate: string; amount: string; from?: string; to?: string };
+type Net = { sent_kwh: string; lines: Line[]; earned: string; opening: string; applied: string; balance: string; expired?: string };
 type Bill = {
   bill_id: number; account_id: string; period_start: string; period_end: string; replaces: number | null; replaced_by: number | null;
   total: string; amount_due: string;
-  detail: { meter_id: string; rate_class: string; plan: string; kwh: string; kw: string; lines: Line[]; subtotal: string; hst: string; rebate: string; rates: [string, string][] };
+  detail: { meter_id: string; rate_class: string; plan: string; kwh: string; kw: string; lines: Line[]; subtotal: string; hst: string; rebate: string; rates: [string, string][]; net_metering?: Net };
 };
 
 const CLASSES: Record<string, string> = { residential: "Residential", gs_lt_50: "Small business", gs_50_4999: "Business, 50 kW or more" };
@@ -19,6 +20,41 @@ const GROUPS = [["electricity", "Electricity"], ["delivery", "Delivery"], ["regu
 const money = (v: string | number) => Number(v).toLocaleString("en-CA", { style: "currency", currency: "CAD" });
 const amount = (v: string) => Number(v).toLocaleString("en-CA", { maximumFractionDigits: 3 });
 const count = (n: number, one: string) => `${n.toLocaleString("en-CA")} ${one}${n === 1 ? "" : "s"}`;
+
+function LineRow({ line: l }: { line: Line }) {
+  const quantity = l.unit === "$" ? money(l.quantity) : `${amount(l.quantity)} ${l.unit}`;
+  return (
+    <tr>
+      <td>
+        {l.label}
+        {l.from && <span className="muted dates">{l.from} to {l.to}</span>}
+        <span className="muted dates narrow">{quantity} at {l.rate}</span>
+      </td>
+      <td className="n wide">{quantity}</td><td className="n wide">{l.rate}</td><td className="n">{money(l.amount)}</td>
+    </tr>
+  );
+}
+
+function NetMetering({ net }: { net: Net }) {
+  return (
+    <>
+      <h3>How the net metering credit was worked out</h3>
+      <div className="table tall charges">
+        <table>
+          <thead><tr><th>Power sent to the grid</th><th className="n wide">Quantity</th><th className="n wide">Rate</th><th className="n">Value</th></tr></thead>
+          <tbody>{net.lines.map((l, i) => <LineRow key={i} line={l} />)}</tbody>
+          <tbody>
+            <tr className="group"><th colSpan={3}>Earned this period</th><th className="n">{money(net.earned)}</th></tr>
+            <tr><td colSpan={3}>Carried in from the last bill</td><td className="n">{money(net.opening)}</td></tr>
+            <tr><td colSpan={3}>Used on this bill</td><td className="n">{money(-Number(net.applied))}</td></tr>
+            {net.expired && <tr><td colSpan={3}>Expired</td><td className="n">{money(-Number(net.expired))}</td></tr>}
+            <tr className="group"><th colSpan={3}>Carried to the next bill</th><th className="n">{money(net.balance)}</th></tr>
+          </tbody>
+        </table>
+      </div>
+    </>
+  );
+}
 
 function BillView({ bill, onOpen }: { bill: Bill; onOpen: (id: number) => void }) {
   const d = bill.detail;
@@ -34,23 +70,24 @@ function BillView({ bill, onOpen }: { bill: Bill; onOpen: (id: number) => void }
         <div><dt>{bill.replaces ? "Corrected total" : "Total"}</dt><dd>{money(bill.total)}</dd></div>
         {bill.replaces && <div><dt>{Number(bill.amount_due) < 0 ? "Credit to customer" : "Extra to pay"}</dt><dd>{money(Math.abs(Number(bill.amount_due)))}</dd></div>}
         <div><dt>Energy used</dt><dd>{amount(d.kwh)} kWh</dd></div>
+        {d.net_metering && <div><dt>Sent to the grid</dt><dd>{amount(d.net_metering.sent_kwh)} kWh</dd></div>}
         <div><dt>Highest demand</dt><dd>{amount(d.kw)} kW</dd></div>
       </dl>
-      <div className="table tall">
+      <div className="table tall charges">
         <table>
-          <thead><tr><th>Charge</th><th className="n">Quantity</th><th className="n">Rate</th><th className="n">Amount</th></tr></thead>
+          <thead><tr><th>Charge</th><th className="n wide">Quantity</th><th className="n wide">Rate</th><th className="n">Amount</th></tr></thead>
           {GROUPS.map(([key, name]) => {
             const lines = d.lines.filter((l) => l.group === key);
+            if (!lines.length) return null;
             return (
               <tbody key={key}>
                 <tr className="group"><th colSpan={3} scope="rowgroup">{name}</th><th className="n">{money(lines.reduce((t, l) => t + Math.round(Number(l.amount) * 100), 0) / 100)}</th></tr>
-                {lines.map((l, i) => (
-                  <tr key={i}><td>{l.label}</td><td className="n">{l.unit === "$" ? money(l.quantity) : `${amount(l.quantity)} ${l.unit}`}</td><td className="n">{l.rate}</td><td className="n">{money(l.amount)}</td></tr>
-                ))}
+                {lines.map((l, i) => <LineRow key={i} line={l} />)}
               </tbody>
             );
           })}
           <tbody>
+            {d.net_metering && <tr className="group"><th colSpan={3}>Net metering credit</th><th className="n">{money(-Number(d.net_metering.applied))}</th></tr>}
             <tr className="group"><th colSpan={3}>Subtotal</th><th className="n">{money(d.subtotal)}</th></tr>
             <tr><td colSpan={3}>HST</td><td className="n">{money(d.hst)}</td></tr>
             {Number(d.rebate) !== 0 && <tr><td colSpan={3}>Ontario Electricity Rebate</td><td className="n">{money(d.rebate)}</td></tr>}
@@ -58,6 +95,7 @@ function BillView({ bill, onOpen }: { bill: Bill; onOpen: (id: number) => void }
           </tbody>
         </table>
       </div>
+      {d.net_metering && <NetMetering net={d.net_metering} />}
       <p className="muted">Rates used: {d.rates.map(([code, from]) => `${code} from ${from}`).join(", ")}.</p>
     </article>
   );

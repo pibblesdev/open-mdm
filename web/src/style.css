@@ -104,3 +104,12 @@ td input[aria-invalid="true"] { border-color: var(--held); }
   nav ul { max-height: 35vh; border-bottom: 1px solid var(--grid); }
   section { padding: 16px; }
 }
+
+.dates { display: block; font-size: 0.85em; }
+.narrow { display: none; }
+@media (max-width: 600px) {
+  .charges .wide { display: none; }
+  .charges .narrow { display: block; }
+  .charges tr { display: flex; }
+  .charges tr > :first-child { flex: 1; }
+}

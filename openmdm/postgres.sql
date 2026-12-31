@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS account (
     active_from  date NOT NULL,
     active_to    date CHECK (active_to >= active_from)
 );
+ALTER TABLE account ADD COLUMN IF NOT EXISTS net_metering boolean NOT NULL DEFAULT false;   -- has an agreement
 CREATE TABLE IF NOT EXISTS market_price (
     price_date  date NOT NULL,
     hour        int  NOT NULL CHECK (hour BETWEEN 0 AND 23),   -- hour of the read day, UTC-5

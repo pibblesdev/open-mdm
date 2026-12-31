@@ -94,12 +94,12 @@ def register_meters(pg, ch, path):
 
 def register_accounts(pg, path):
     with open(path, newline="") as f:
-        rows = [(r["account"], r["meter"], r["rate_class"], r["plan"], r["active_from"], r["active_to"] or None)
-                for r in csv.DictReader(f)]
+        rows = [(r["account"], r["meter"], r["rate_class"], r["plan"], r["active_from"], r["active_to"] or None,
+                 r.get("net_metering", "") == "yes") for r in csv.DictReader(f)]
     with pg.transaction(), pg.cursor() as cur:
-        cur.executemany("INSERT INTO account VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (account_id) DO UPDATE SET "
+        cur.executemany("INSERT INTO account VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT (account_id) DO UPDATE SET "
                         "meter_id = excluded.meter_id, rate_class = excluded.rate_class, plan = excluded.plan, "
-                        "active_from = excluded.active_from, active_to = excluded.active_to", rows)
+                        "active_from = excluded.active_from, active_to = excluded.active_to, net_metering = excluded.net_metering", rows)
     return len(rows)
 
 

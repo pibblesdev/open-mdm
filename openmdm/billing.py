@@ -69,46 +69,162 @@ def billing_months(start, end):
     return Decimal(1) if whole or 28 <= days <= 33 else Decimal(days) / 30
 
 
-def calculate(tariff, prices, plan, usage, months=Decimal(1), summer=False):
-    """usage holds Decimals: kwh, kw, market_cost, and kWh per period as tou_* and ulo_*."""
-    kwh, loss = usage["kwh"], Decimal(tariff["loss_factor"])
-    lines = []
+def _tiers(kwh, limit):
+    """Split each part's kWh between the two tiers. The limit covers the whole bill, shared in proportion to use."""
+    total, used, before, out = sum(kwh, Decimal(0)), Decimal(0), Decimal(0), []
+    for q in kwh:
+        used += q
+        first = (min(total, limit) * used / total).quantize(Decimal("0.001"), ROUND_HALF_UP) if total else Decimal(0)
+        out.append((first - before, q - first + before))
+        before = first
+    return out
 
-    def add(group, label, quantity, unit, rate):
-        amount = cents(quantity * rate)
-        if amount:
-            lines.append({"group": group, "label": label, "quantity": str(quantity.normalize() + 0), "unit": unit,
-                          "rate": str(rate), "amount": str(amount)})
-        return amount
 
+def _electricity(parts, plan, key, months):
+    """(label, quantity, rate) for each part's electricity, on any plan but market."""
     if plan == "tiered":
-        limits = prices["tiered"]["threshold_kwh"]["residential" if tariff["rate_class"] == "residential" else "other"]
-        limit = limits["summer" if summer else "winter"] * months
-        first = min(kwh, limit)
-        parts = [("Tier 1", first, prices["tiered"]["first"]), ("Tier 2", kwh - first, prices["tiered"]["rest"])]
-    elif plan in ("tou", "ulo"):
-        parts = [(NAMES[p], usage[f"{plan}_{p}"], prices[plan][p]) for p in (TOU if plan == "tou" else ULO)]
-    else:
-        parts = []
-    commodity = sum((add("electricity", name, q, "kWh", Decimal(rate)) for name, q, rate in parts), Decimal(0))
+        days = sum(p["days"] for p in parts)
+        limit = sum(p["prices"]["tiered"]["threshold_kwh"]["residential" if p["tariff"]["rate_class"] == "residential" else "other"]
+                    ["summer" if p["summer"] else "winter"] * p["days"] for p in parts) * months / days
+        return [[("Tier 1", first, Decimal(p["prices"]["tiered"]["first"])), ("Tier 2", rest, Decimal(p["prices"]["tiered"]["rest"]))]
+                for p, (first, rest) in zip(parts, _tiers([p[key]["kwh"] for p in parts], limit))]
     if plan == "market":
-        # The hourly price already varies, so show the average the customer paid.
-        amount = cents(usage["market_cost"] * loss)
-        average = (usage["market_cost"] / kwh).quantize(Decimal("0.000001")) if kwh else Decimal(0)
-        lines.append({"group": "electricity", "label": "Market price, including losses", "quantity": str((kwh * loss).normalize() + 0),
-                      "unit": "kWh", "rate": str(average), "amount": str(amount)})
-    else:
-        add("delivery", "Line losses", commodity, "$", loss - 1)
+        return [[] for _ in parts]
+    return [[(NAMES[k], p[key][f"{plan}_{k}"], Decimal(p["prices"][plan][k])) for k in (TOU if plan == "tou" else ULO)] for p in parts]
 
-    basis = {"month": (months, "month"), "kwh": (kwh, "kWh"), "kwh_loss": (kwh * loss, "kWh"), "kw": (usage["kw"] * months, "kW")}
-    for c in tariff["charges"]:
-        if c.get("only", plan) == plan:
-            add(c["group"], c["label"], *basis[c["basis"]], Decimal(c["rate"]))
 
-    subtotal = sum((Decimal(x["amount"]) for x in lines), Decimal(0))
-    hst = cents(subtotal * Decimal(prices["hst"]))
-    rebate = -cents(subtotal * Decimal(prices["rebate"])) if tariff["rebate"] else Decimal(0)
-    return {"lines": lines, "subtotal": str(subtotal), "hst": str(hst), "rebate": str(rebate), "total": str(subtotal + hst + rebate)}
+class _Lines:
+    """Bill lines. The same charge at the same rate in several parts of the period becomes one line."""
+    def __init__(self):
+        self.items, self.order = {}, {}
+
+    def add(self, part, group, label, unit, rate, quantity):
+        self.order.setdefault((group, label), len(self.order))
+        item = self.items.setdefault((group, label, unit, rate), {"quantity": Decimal(0), "from": part["start"]})
+        item["quantity"] += quantity
+        item["to"] = part["end"]
+
+    def done(self, start, end, scale):
+        """Rounded lines. scale turns days into months, and days at a demand into kW months."""
+        out = []
+        for (group, label, unit, rate), item in sorted(self.items.items(), key=lambda x: (self.order[x[0][:2]], x[1]["from"])):
+            quantity = item["quantity"]
+            if unit in scale:
+                share, size = scale[unit]
+                quantity = (quantity * share).quantize(Decimal("0.000001"), ROUND_HALF_UP) * size
+            amount = cents(quantity * rate)
+            if amount:
+                line = {"group": group, "label": label, "quantity": f"{quantity.normalize() + 0:f}", "unit": unit, "rate": str(rate), "amount": str(amount)}
+                if (item["from"], item["to"]) != (start, end):
+                    line |= {"from": str(item["from"]), "to": str(item["to"])}
+                out.append(line)
+        return out
+
+
+def _total(lines):
+    return sum((Decimal(x["amount"]) for x in lines), Decimal(0))
+
+
+def _taxes(parts, subtotal, weights):
+    """HST and rebate. When their rates change partway, the subtotal is shared out by each part's charges."""
+    rates = [(Decimal(p["prices"]["hst"]), Decimal(p["prices"]["rebate"]) if p["tariff"]["rebate"] else Decimal(0)) for p in parts]
+    whole, left, hst, rebate = sum(weights, Decimal(0)), subtotal, Decimal(0), Decimal(0)
+    groups = list(dict.fromkeys(rates))
+    for g in groups:
+        share = left if g == groups[-1] or not whole else cents(subtotal * sum(w for w, r in zip(weights, rates) if r == g) / whole)
+        left -= share
+        hst += cents(share * g[0])
+        rebate -= cents(share * g[1])
+    return hst, rebate
+
+
+def calculate(parts, plan, months=Decimal(1), kw=Decimal(0), credit=None):
+    """Work out one bill.
+
+    parts: the billing period, split wherever rates change. Each has start, end, days, summer, tariff, prices and
+    used: Decimals for kwh, market_cost, and kWh per price period as tou_* and ulo_*. With net metering also sent.
+    kw: highest demand in the whole period. credit: opening net metering balance, or None without net metering.
+    """
+    start, end, days = parts[0]["start"], parts[-1]["end"], sum(p["days"] for p in parts)
+    lines, weights, by_loss = _Lines(), [], {}
+    for p, electricity in zip(parts, _electricity(parts, plan, "used", months)):
+        t, used = p["tariff"], p["used"]
+        kwh, loss = used["kwh"], Decimal(t["loss_factor"])
+        cost = Decimal(0)
+        for label, quantity, rate in electricity:
+            lines.add(p, "electricity", label, "kWh", rate, quantity)
+            cost += quantity * rate
+        if plan == "market":
+            cost = used["market_cost"]
+        group = by_loss.setdefault(loss, {"start": p["start"], "kwh": Decimal(0), "cost": Decimal(0)})
+        group["kwh"], group["cost"], group["end"] = group["kwh"] + kwh, group["cost"] + cost, p["end"]
+        weight = cost * loss
+        for c in t["charges"]:
+            if c.get("only", plan) != plan:
+                continue
+            rate = Decimal(c["rate"])
+            unit, quantity, months_kw = {"month": ("month", p["days"], 1), "kw": ("kW", p["days"], kw), "kwh": ("kWh", kwh, None),
+                                         "kwh_loss": ("kWh", kwh * loss, None)}[c["basis"]]
+            lines.add(p, c["group"], c["label"], unit, rate, Decimal(quantity))
+            weight += rate * quantity * (months_kw * months / days if months_kw is not None else 1)
+        weights.append(weight)
+    lines = lines.done(start, end, {"month": (months / days, Decimal(1)), "kW": (months / days, kw)})
+
+    bought = _total(x for x in lines if x["group"] == "electricity")
+    for n, (loss, g) in enumerate(by_loss.items()):
+        dates = {"from": str(g["start"]), "to": str(g["end"])} if len(by_loss) > 1 else {}
+        if plan == "market":   # the hourly price already varies, so show the average the customer paid
+            average = (g["cost"] / g["kwh"]).quantize(Decimal("0.000001")) if g["kwh"] else Decimal(0)
+            lines.insert(n, {"group": "electricity", "label": "Market price, including losses", "quantity": f"{(g['kwh'] * loss).normalize() + 0:f}",
+                             "unit": "kWh", "rate": str(average), "amount": str(cents(g["cost"] * loss)), **dates})
+        else:
+            quantity = bought if len(by_loss) == 1 else cents(g["cost"])
+            if amount := cents(quantity * (loss - 1)):
+                lines.append({"group": "delivery", "label": "Line losses", "quantity": str(quantity), "unit": "$",
+                              "rate": str(loss - 1), "amount": str(amount), **dates})
+
+    detail = {}
+    if credit is not None:
+        # O. Reg. 541/05, section 8: credits cover charges based on use or demand, never the fixed ones.
+        # Power sent earns the same per-kWh rates as power used, without line losses.
+        earned = _credit_lines(parts, plan, months, start, end)
+        available = _total(earned) + credit
+        applied = min(available, _total(x for x in lines if x["unit"] != "month"))
+        detail["net_metering"] = {"sent_kwh": str(sum((p["sent"]["kwh"] for p in parts), Decimal(0))), "lines": earned, "earned": str(_total(earned)),
+                                  "opening": str(credit), "applied": str(applied), "balance": str(available - applied)}
+        if applied:
+            lines.append({"group": "credit", "label": "Net metering credit", "quantity": "1", "unit": "", "rate": "", "amount": str(-applied)})
+
+    subtotal = _total(lines)
+    hst, rebate = _taxes(parts, subtotal, weights)
+    return {"lines": lines, "subtotal": str(subtotal), "hst": str(hst), "rebate": str(rebate), "total": str(subtotal + hst + rebate)} | detail
+
+
+def _credit_lines(parts, plan, months, start, end):
+    lines, cost = _Lines(), Decimal(0)
+    for p, electricity in zip(parts, _electricity(parts, plan, "sent", months)):
+        for label, quantity, rate in electricity:
+            lines.add(p, "credit", label, "kWh", rate, quantity)
+        cost += p["sent"]["market_cost"]
+        per_kwh = sum((Decimal(c["rate"]) for c in p["tariff"]["charges"] if c["basis"] in ("kwh", "kwh_loss") and c.get("only", plan) == plan), Decimal(0))
+        lines.add(p, "credit", "Delivery and regulatory charges per kWh", "kWh", per_kwh, p["sent"]["kwh"])
+    out = lines.done(start, end, {})
+    if plan == "market" and cents(cost):
+        kwh = sum((p["sent"]["kwh"] for p in parts), Decimal(0))
+        out.insert(0, {"group": "credit", "label": "Market price", "quantity": str(kwh), "unit": "kWh",
+                       "rate": str((cost / kwh).quantize(Decimal("0.000001"))), "amount": str(cents(cost))})
+    return out
+
+
+def close_credit(detail, start, end, since, actual_reading, final):
+    """Carry the balance forward, or end it: after 12 months of carrying one, or with the account's last bill."""
+    n = detail["net_metering"]
+    balance, since = Decimal(n["balance"]), since or start
+    year_on = date(since.year + 1, since.month, min(since.day, 28) if since.month == 2 else since.day)
+    if balance > 0 and (final or (end + DAY >= year_on and actual_reading)):
+        n |= {"expired": str(balance), "balance": "0"}
+        balance = Decimal(0)
+    n["since"] = str(since) if balance > 0 else None
 
 
 # ---- A billing run ----------------------------------------------------------
@@ -116,7 +232,7 @@ def calculate(tariff, prices, plan, usage, months=Decimal(1), summer=False):
 USAGE = """
 WITH
   per_version AS (
-    SELECT read_date, meter_id, channel, run_id, vals, interval_min,
+    SELECT read_date, meter_id, channel, run_id, vals, interval_min, end_reg,
            NOT arrayExists(s -> s NOT IN ('VAL', 'EST'), status) AS billable,
            arrayMap(i -> intDiv((i - 1) * interval_min, 60) + 1, range(1, length(vals) + 1)) AS hours
     FROM vee_block
@@ -128,16 +244,16 @@ WITH
                    ifNull(arrayMax(vals), 0) * 60 / interval_min,
                    arrayMap(k -> arraySum(arrayMap((v, h) -> if(p.tou[h] = k, ifNull(v, 0), 0), vals, hours)), range(1, 4)),
                    arrayMap(k -> arraySum(arrayMap((v, h) -> if(p.ulo[h] = k, ifNull(v, 0), 0), vals, hours)), range(1, 5)),
-                   arraySum(arrayMap((v, h) -> toDecimal128(ifNull(v, 0), 3) * p.price[h], vals, hours))), run_id) AS x
+                   arraySum(arrayMap((v, h) -> toDecimal128(ifNull(v, 0), 3) * p.price[h], vals, hours)),
+                   end_reg IS NOT NULL), run_id) AS x, any(p.part) AS part
     FROM per_version AS v INNER JOIN price_hours AS p ON p.read_date = v.read_date
     GROUP BY read_date, meter_id, channel
   )
-SELECT meter_id, sumIf(x.2, channel = 'KWH_REC') > 0 AS sends_power,
-       countIf(channel = 'KWH_DEL') AS days, countIf(NOT x.1) AS unfinished,
-       sumIf(x.2, channel = 'KWH_DEL') AS kwh, maxIf(x.3, channel = 'KWH_DEL') AS kw,
-       sumForEachIf(x.4, channel = 'KWH_DEL') AS tou, sumForEachIf(x.5, channel = 'KWH_DEL') AS ulo,
-       sumIf(x.6, channel = 'KWH_DEL') AS market_cost
-FROM per_day GROUP BY meter_id
+SELECT meter_id, part, countIf(channel = 'KWH_DEL') AS days, countIf(NOT x.1) AS unfinished,
+       maxIf(x.3, channel = 'KWH_DEL') AS kw, countIf(channel = 'KWH_DEL' AND read_date = {b:Date} AND x.7) > 0 AS actual_reading,
+       (sumIf(x.2, channel = 'KWH_DEL'), sumForEachIf(x.4, channel = 'KWH_DEL'), sumForEachIf(x.5, channel = 'KWH_DEL'), sumIf(x.6, channel = 'KWH_DEL')) AS used,
+       (sumIf(x.2, channel = 'KWH_REC'), sumForEachIf(x.4, channel = 'KWH_REC'), sumForEachIf(x.5, channel = 'KWH_REC'), sumIf(x.6, channel = 'KWH_REC')) AS sent
+FROM per_day GROUP BY meter_id, part ORDER BY meter_id, part
 """
 
 
@@ -151,64 +267,92 @@ def load_tariffs(pg):
             raise SystemExit(f"{path.name} changed after it was loaded. Rates in use can't be edited; add a new version.")
 
 
-def _rates(pg, start, end):
-    """Rates in force for the whole period, by class. A period that crosses a change finds none."""
-    out = {}
-    for rate_class, params in pg.execute("SELECT rate_class, params FROM tariff WHERE effective_from <= %s AND effective_to >= %s",
-                                         (start, end)):
-        if rate_class in out:
-            raise SystemExit(f"two sets of {rate_class} rates cover {start} to {end}")
-        out[rate_class] = params
+def _parts(pg, start, end):
+    """Split a period wherever a rate or season starts, with the rates in force in each part, by class."""
+    rows = pg.execute("SELECT rate_class, effective_from, effective_to, params FROM tariff WHERE effective_from <= %s AND effective_to >= %s",
+                      (end, start)).fetchall()
+    starts = {start} | {r[1] for r in rows if r[1] > start} | {r[2] + DAY for r in rows if r[2] < end}
+    starts |= {d for y in range(start.year, end.year + 1) for d in (date(y, 5, 1), date(y, 11, 1)) if start < d <= end}
+    starts = sorted(starts)
+    out = []
+    for a, b in zip(starts, [d - DAY for d in starts[1:]] + [end]):
+        rates = {}
+        for rate_class, first, last, params in rows:
+            if first <= a and last >= b:
+                if rate_class in rates:
+                    raise SystemExit(f"two sets of {rate_class} rates cover {a} to {b}")
+                rates[rate_class] = params
+        if "prices" not in rates:
+            raise SystemExit(f"no electricity prices cover {a} to {b}")
+        out.append({"start": a, "end": b, "days": (b - a).days + 1, "summer": is_summer(a), "rates": rates})
     return out
 
 
-def _usage(pg, ch, profile, start, end):
+def _amounts(kwh, tou, ulo, market_cost):
+    """An empty array means the meter doesn't measure this direction."""
+    return {"kwh": Decimal(kwh), "market_cost": Decimal(market_cost), **{f"tou_{k}": v for k, v in zip(TOU, tou or [Decimal(0)] * 3)},
+            **{f"ulo_{k}": v for k, v in zip(ULO, ulo or [Decimal(0)] * 4)}}
+
+
+def _usage(pg, ch, profile, parts):
+    start, end = parts[0]["start"], parts[-1]["end"]
     market = {(d, h): p for d, h, p in pg.execute("SELECT * FROM market_price WHERE price_date BETWEEN %s AND %s", (start, end))}
-    days = [start + timedelta(days=i) for i in range((end - start).days + 1)]
     rows = []
-    for d in days:
-        tou, ulo = periods_for(d)
-        rows.append((d, [TOU.index(x) + 1 for x in tou], [ULO.index(x) + 1 for x in ulo],
-                     [market.get((d, h), Decimal(0)) for h in range(24)]))
+    for n, p in enumerate(parts):
+        for d in (p["start"] + timedelta(days=i) for i in range(p["days"])):
+            tou, ulo = periods_for(d)
+            rows.append((d, n, [TOU.index(x) + 1 for x in tou], [ULO.index(x) + 1 for x in ulo],
+                         [market.get((d, h), Decimal(0)) for h in range(24)]))
     ch.command("DROP TEMPORARY TABLE IF EXISTS price_hours")
-    ch.command("CREATE TEMPORARY TABLE price_hours (read_date Date, tou Array(UInt8), ulo Array(UInt8), price Array(Decimal(18, 6)))")
-    ch.insert("price_hours", rows, column_names=["read_date", "tou", "ulo", "price"])
-    result = ch.query(USAGE, parameters={"profile": profile, "a": start, "b": end})
-    return {r[0]: dict(zip(result.column_names, r)) for r in result.result_rows}, len(market) == 24 * len(days)
+    ch.command("CREATE TEMPORARY TABLE price_hours (read_date Date, part UInt8, tou Array(UInt8), ulo Array(UInt8), price Array(Decimal(18, 6)))")
+    ch.insert("price_hours", rows, column_names=["read_date", "part", "tou", "ulo", "price"])
+    out = {}
+    for meter, part, days, unfinished, kw, actual, used, sent in ch.query(USAGE, parameters={"profile": profile, "a": start, "b": end}).result_rows:
+        u = out.setdefault(meter, {"days": 0, "unfinished": 0, "kw": Decimal(0), "actual": False, "parts": {}})
+        u["days"] += days
+        u["unfinished"] += unfinished
+        u["kw"] = max(u["kw"], Decimal(kw))
+        u["actual"] |= bool(actual)
+        u["parts"][part] = {"used": _amounts(*used), "sent": _amounts(*sent)}
+    return out, len(market) == 24 * len(rows)
 
 
 def run(pg, ch, start, end, profile="strict"):
     with exclusive(pg):
-        rates, months = _rates(pg, start, end), billing_months(start, end)
-        if "prices" not in rates:
-            raise SystemExit(f"no single set of electricity prices covers {start} to {end}")
-        if is_summer(start) != is_summer(end):
-            raise SystemExit("the period crosses a season change, which isn't supported yet")
-        usage, have_market = _usage(pg, ch, profile, start, end)
+        parts, months = _parts(pg, start, end), billing_months(start, end)
+        length = (end - start).days + 1
+        usage, have_market = _usage(pg, ch, profile, parts)
         run_id = pg.execute("INSERT INTO bill_run (period_start, period_end, profile) VALUES (%s, %s, %s) RETURNING bill_run_id",
                             (start, end, profile)).fetchone()[0]
         previous = {a: (bid, s, e, detail, total) for a, bid, s, e, detail, total in pg.execute(
             "SELECT account_id, bill_id, period_start, period_end, detail, total FROM bill b "
             "WHERE period_start <= %s AND period_end >= %s AND NOT EXISTS (SELECT 1 FROM bill n WHERE n.replaces = b.bill_id)",
             (end, start))}
+        # The bill before this one, which holds the opening net metering balance.
+        before = {a: (e, net) for a, e, net in pg.execute("""
+            SELECT DISTINCT ON (account_id) account_id, period_end, detail->'net_metering' FROM bill b
+            WHERE period_end < %s AND NOT EXISTS (SELECT 1 FROM bill n WHERE n.replaces = b.bill_id)
+            ORDER BY account_id, period_end DESC""", (start,))}
         bills, holds, meters = [], [], []
-        accounts = pg.execute("SELECT account_id, meter_id, rate_class, plan, active_from, active_to FROM account "
+        accounts = pg.execute("SELECT account_id, meter_id, rate_class, plan, active_from, active_to, net_metering FROM account "
                               "WHERE active_from <= %s AND (active_to IS NULL OR active_to >= %s) ORDER BY account_id",
                               (end, start)).fetchall()
-        for account, meter, rate_class, plan, opened, closed in accounts:
+        for account, meter, rate_class, plan, opened, closed, net_metering in accounts:
             u, old = usage.get(meter), previous.get(account)
             if old and (old[1], old[2]) != (start, end):
                 reason = "Already billed for part of this period"
             elif opened > start or (closed and closed < end):
                 reason = "Account opened or closed during the period"
-            elif rate_class not in rates:
-                reason = "No single set of rates covers this period"
-            elif not u or u["days"] < (end - start).days + 1:
+            elif any(rate_class not in p["rates"] for p in parts):
+                reason = "No rates cover the whole period"
+            elif not u or u["days"] < length:
                 reason = "Some days have no reads"
             elif u["unfinished"]:
                 reason = "Reads still need review"
-            elif u["sends_power"]:
-                reason = "Sends power to the grid: net metering isn't supported yet"
+            elif not net_metering and any(p["sent"]["kwh"] for p in u["parts"].values()):
+                reason = "Sends power to the grid without a net metering agreement"
+            elif net_metering and account in before and before[account][0] != start - DAY:
+                reason = "The period before this one must be billed first"
             elif plan == "market" and not have_market:
                 reason = "Market prices are missing for some hours"
             else:
@@ -216,11 +360,15 @@ def run(pg, ch, start, end, profile="strict"):
             if reason:
                 holds.append((run_id, account, reason))
                 continue
-            amounts = {"kwh": u["kwh"], "kw": Decimal(u["kw"]), "market_cost": u["market_cost"],
-                       **{f"tou_{k}": v for k, v in zip(TOU, u["tou"])}, **{f"ulo_{k}": v for k, v in zip(ULO, u["ulo"])}}
-            detail = calculate(rates[rate_class], rates["prices"], plan, amounts, months, is_summer(start))
-            detail |= {"plan": plan, "rate_class": rate_class, "meter_id": meter, "kwh": str(u["kwh"]), "kw": str(amounts["kw"]),
-                       "rates": [[r["code"], r["effective_from"]] for r in (rates[rate_class], rates["prices"])]}
+            mine = [{**p, **u["parts"][n], "tariff": p["rates"][rate_class], "prices": p["rates"]["prices"]} for n, p in enumerate(parts)]
+            last = (before[account][1] or {}) if net_metering and account in before else {}
+            detail = calculate(mine, plan, months, u["kw"], Decimal(last.get("balance", 0)) if net_metering else None)
+            if net_metering:
+                since = last.get("since")
+                close_credit(detail, start, end, since and date.fromisoformat(since), u["actual"], closed == end)
+            versions = dict.fromkeys((t["code"], t["effective_from"]) for p in mine for t in (p["tariff"], p["prices"]))
+            detail |= {"plan": plan, "rate_class": rate_class, "meter_id": meter, "kwh": str(sum(p["used"]["kwh"] for p in mine)),
+                       "kw": str(u["kw"]), "rates": [list(v) for v in versions]}
             if old and old[3] == detail:
                 continue
             total = Decimal(detail["total"])
@@ -245,10 +393,16 @@ def run(pg, ch, start, end, profile="strict"):
             with cur.copy("COPY bill_hold FROM STDIN") as copy:
                 for h in holds:
                     copy.write_row(h)
+        # A changed credit balance makes the account's next bill out of date.
+        stale = pg.execute("""
+            SELECT count(*), min(n.period_start) FROM bill b JOIN bill n ON n.account_id = b.account_id AND n.period_start = b.period_end + 1
+            WHERE b.bill_run_id = %s AND NOT EXISTS (SELECT 1 FROM bill x WHERE x.replaces = n.bill_id)
+              AND (n.detail->'net_metering'->>'opening')::numeric <> (b.detail->'net_metering'->>'balance')::numeric""", (run_id,)).fetchone()
     reasons = {}
     for _, _, reason in holds:
         reasons[reason] = reasons.get(reason, 0) + 1
     return {"run": run_id, "accounts": len(accounts), "billed": sum(b[4] is None for b in bills),
             "corrected": sum(b[4] is not None for b in bills), "unchanged": len(accounts) - len(bills) - len(holds),
-            "amount_due": str(sum((b[7] for b in bills), Decimal(0))), "held": reasons}
+            "amount_due": str(sum((b[7] for b in bills), Decimal(0))), "held": reasons,
+            **({"next_bills_to_run_again": stale[0], "starting": str(stale[1])} if stale[0] else {})}
 
