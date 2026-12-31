@@ -3,7 +3,7 @@ import csv
 import json
 import os
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import clickhouse_connect
@@ -96,6 +96,12 @@ def register_accounts(pg, path):
     with open(path, newline="") as f:
         rows = [(r["account"], r["meter"], r["rate_class"], r["plan"], r["active_from"], r["active_to"] or None,
                  r.get("net_metering", "") == "yes") for r in csv.DictReader(f)]
+    # The file's plan is the one the account opened with, so changing it would rewrite bills already sent.
+    billed = dict(pg.execute("SELECT account_id, plan FROM account a WHERE EXISTS (SELECT 1 FROM bill b WHERE b.account_id = a.account_id)"))
+    switched = [r[0] for r in rows if billed.get(r[0], r[3]) != r[3]]
+    if switched:
+        raise SystemExit(f"Nothing was saved: {len(switched)} accounts with bills have a different plan in this file, starting with {switched[0]}. "
+                         "Use the plans command to change a plan.")
     try:
         with pg.transaction(), pg.cursor() as cur:
             cur.executemany("INSERT INTO account VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT (account_id) DO UPDATE SET "
@@ -104,6 +110,23 @@ def register_accounts(pg, path):
     except psycopg.errors.ExclusionViolation as e:
         raise SystemExit(f"Nothing was saved: two accounts would have the same meter on the same days. {e.diag.message_detail}")
     return len(rows)
+
+
+def register_plans(pg, path, plan_start):
+    """Record customers' plan choices. Returns (account, plan, first day a billing period can start on it)."""
+    with open(path, newline="") as f:
+        rows = [(r["account"], date.fromisoformat(r["received"]), r["plan"], r.get("starts")) for r in csv.DictReader(f)]
+    rows = [(a, received, plan, date.fromisoformat(starts) if starts else plan_start(received)) for a, received, plan, starts in rows]
+    plans = dict(pg.execute("SELECT account_id, plan FROM account WHERE account_id = ANY(%s)", ([r[0] for r in rows],)))
+    for account, received, plan, starts in rows:
+        problem = ("no such account" if account not in plans else "it pays market prices, which this can't change" if plans[account] == "market"
+                   else f"unknown plan {plan}" if plan not in ("tou", "tiered", "ulo") else "it can't start before the notice arrived" if starts <= received else None)
+        if problem:
+            raise SystemExit(f"Nothing was saved. {account}: {problem}.")
+    with pg.transaction(), pg.cursor() as cur:
+        cur.executemany("INSERT INTO plan_change (account_id, received_on, plan, starts_on) VALUES (%s, %s, %s, %s) "
+                        "ON CONFLICT (account_id, received_on) DO UPDATE SET plan = excluded.plan, starts_on = excluded.starts_on", rows)
+    return [(a, plan, starts) for a, _, plan, starts in rows]
 
 
 def load_prices(pg, path):

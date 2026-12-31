@@ -337,7 +337,7 @@ def test_bills_over_the_web(month, monkeypatch):
     month.bill()
     auth.set_password(month.pg, "dana", "correct horse battery")
     web = TestClient(app)
-    for path in ("/api/bill-runs", "/api/bill-runs/1/bills", "/api/bills/1"):
+    for path in ("/api/bill-runs", "/api/bill-runs/1/bills", "/api/bill-runs/1/no-account", "/api/bills/1"):
         assert web.get(path).status_code == 401
     web.post("/api/session", json={"username": "dana", "password": "correct horse battery"})
     [run] = web.get("/api/bill-runs").json()
@@ -347,3 +347,61 @@ def test_bills_over_the_web(month, monkeypatch):
     bill = web.get(f"/api/bills/{row['bill_id']}").json()
     assert bill["total"] == row["total"] == run["amount_due"] and bill["replaced_by"] is None and not bill["final"]
     assert web.get("/api/bills/999").status_code == 404
+    assert web.get("/api/bill-runs/1/no-account").json() == {"meters": 0, "kwh": "0", "items": []}
+
+
+def test_a_plan_change_waits_ten_business_days():
+    # Monday 7 December: the tenth business day, counting that one, is Friday the 18th.
+    assert billing.plan_start(date(2026, 12, 7)) == date(2026, 12, 19)
+    # Monday 21 December: skips weekends, Christmas and New Year's Day. Boxing Day is a Saturday and doesn't move.
+    assert billing.plan_start(date(2026, 12, 21)) == date(2027, 1, 6)
+    weekdays_off = lambda y: [d for d in (date(y, 1, 1) + n * DAY for n in range(365)) if d.weekday() < 5 and not billing.is_business_day(d)]
+    assert weekdays_off(2027) == [date(2027, *x) for x in [
+        (1, 1), (2, 15), (3, 26), (3, 29), (5, 24), (7, 1), (8, 2), (9, 6), (10, 11), (11, 11), (12, 27)]]
+    assert date(2022, 12, 27) in weekdays_off(2022) and date(2023, 1, 2) in weekdays_off(2023)   # Christmas, then New Year's Day, on a Sunday
+    assert billing.plan_start(date(2026, 12, 5)) == date(2026, 12, 19)   # a Saturday counts from Monday
+
+
+def plans(month, *rows):
+    path = month.tmp / "plans.csv"
+    path.write_text("\n".join(["account,received,plan,starts", *rows]))
+    return db.register_plans(month.pg, path, billing.plan_start)
+
+
+def test_a_plan_change_starts_with_a_billing_period_and_leaves_older_bills_alone(month):
+    first, second = (START, date(2026, 12, 14)), (date(2026, 12, 15), END)
+    plan_of = lambda: [r[0] for r in month.pg.execute("SELECT detail->>'plan' FROM bill b WHERE " + billing.CURRENT + " ORDER BY period_start")]
+    billing.run(month.pg, month.ch, *first)
+    assert plans(month, "A1,2026-11-30,ulo,") == [("A1", "ulo", date(2026, 12, 12))]   # too late for the first period
+    billing.run(month.pg, month.ch, *second)
+    assert plan_of() == ["tou", "ulo"]
+    assert billing.run(month.pg, month.ch, *first)["unchanged"] == 1 and billing.periods_to_run_again(month.pg) == []
+    # The same notice, processed sooner: the first period now needs correcting.
+    plans(month, "A1,2026-11-30,ulo,2026-12-01")
+    assert billing.periods_to_run_again(month.pg) == [(*first, 1)]
+    assert billing.run(month.pg, month.ch, *first)["corrected"] == 1 and plan_of() == ["ulo", "ulo"]
+    plans(month, "A1,2026-12-01,tiered,2026-12-15")   # a newer choice wins
+    assert billing.periods_to_run_again(month.pg) == [(*second, 1)]
+
+
+def test_plan_changes_that_make_no_sense_are_refused(month):
+    for row, why in (("A9,2026-12-01,ulo,", "no such account"), ("A1,2026-12-01,cheap,", "unknown plan"), ("A1,2026-12-01,ulo,2026-12-01", "before the notice")):
+        with pytest.raises(SystemExit, match=why):
+            plans(month, row)
+    month.bill()
+    with pytest.raises(SystemExit, match="plans command"):
+        accounts(month, "A1,R1,residential,ulo,2026-01-01,")
+    assert month.pg.execute("SELECT count(*) FROM plan_change").fetchone()[0] == 0
+
+
+def test_power_used_with_no_account(month):
+    accounts(month, "A1,R1,residential,tou,2026-01-01,2026-12-10", "A2,R1,residential,tou,2026-12-14,2026-12-20")
+    gap = lambda first, last, kwh, unread, before: {"meter_id": "R1", "first": date(2026, 12, first), "last": date(2026, 12, last), "kwh": kwh,
+                                                    "days_without_reads": unread, "previous_account": before}
+    assert billing.without_account(month.pg, month.ch, START, END) == [gap(21, 28, "192.000", 0, "A2"), gap(11, 13, "72.000", 0, "A1")]
+    # Reads that need review aren't counted as used, but the days are still listed.
+    month.load(date(2026, 12, 12), (put(FLAT, h5=12.0), 264, 299))
+    vee.run(month.pg, month.ch, date(2026, 12, 12))
+    assert billing.without_account(month.pg, month.ch, START, date(2026, 12, 20)) == [gap(11, 13, "48.000", 1, "A1")]
+    accounts(month, "A2,R1,residential,tou,2026-12-11,")
+    assert billing.without_account(month.pg, month.ch, START, END) == []

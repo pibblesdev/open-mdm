@@ -12,7 +12,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from .db import exclusive
-from .vee import DAY, holidays
+from .vee import DAY, easter, holidays
 
 TARIFFS = Path(__file__).parent / "tariffs"
 LOCAL, READ_DAY = ZoneInfo("America/Toronto"), timezone(timedelta(hours=-5))
@@ -27,16 +27,37 @@ def cents(x):
 
 # ---- Prices by hour ---------------------------------------------------------
 
+def civic_holiday(year):
+    first = date(year, 8, 1)
+    return first + timedelta(days=-first.weekday() % 7)
+
+
 def price_holidays(year):
     """Days with holiday prices. One that falls on a weekend moves to the next free weekday."""
-    first = date(year, 8, 1)
-    civic = first + timedelta(days=-first.weekday() % 7)
     out = set()
-    for d in sorted(holidays(year) | {civic}):
+    for d in sorted(holidays(year) | {civic_holiday(year)}):
         while d.weekday() >= 5 or d in out:
             d += DAY
         out.add(d)
     return out
+
+
+def is_business_day(d):
+    """As the Standard Supply Service Code defines it, using the Legislation Act's holidays (section 88). They differ from price holidays."""
+    y, christmas = d.year, date(d.year, 12, 25).weekday()
+    off = holidays(y) | {civic_holiday(y), easter(y) + DAY, date(y, 11, 11)}
+    off |= {date(y, m, 2) for m in (1, 7) if date(y, m, 1).weekday() == 6} | ({date(y, 12, 27)} if christmas >= 5 else set())
+    return d.weekday() < 5 and d not in off
+
+
+def plan_start(received):
+    """The first day after ten business days, counting the day the notice arrived (Standard Supply Service Code, 3.5.4 and 3.5.7)."""
+    d, count = received, 0
+    while True:
+        count += is_business_day(d)
+        d += DAY
+        if count == 10:
+            return d
 
 
 def is_summer(d):
@@ -333,6 +354,9 @@ class _Account:
 
 
 CANCELLED = {"cancelled": True, "lines": [], "subtotal": "0", "hst": "0", "rebate": "0", "total": "0", "kwh": "0", "kw": "0", "rates": []}
+# The plan in force for a billing period starting on a given day. A period never mixes plans.
+PLAN = ("coalesce((SELECT c.plan FROM plan_change c WHERE c.account_id = a.account_id AND c.starts_on <= %s "
+        "ORDER BY c.received_on DESC LIMIT 1), a.plan)")
 CURRENT = "NOT EXISTS (SELECT 1 FROM bill n WHERE n.replaces = b.bill_id)"
 
 
@@ -341,8 +365,8 @@ def run(pg, ch, start, end, profile="strict"):
     with exclusive(pg):
         parts, length = _parts(pg, start, end), (end - start).days + 1
         accounts = [_Account(row, start, end) for row in pg.execute(
-            "SELECT account_id, meter_id, rate_class, plan, active_from, active_to, net_metering FROM account "
-            "WHERE active_from <= %s AND (active_to IS NULL OR active_to >= %s) ORDER BY account_id", (end, start))]
+            f"SELECT account_id, meter_id, rate_class, {PLAN}, active_from, active_to, net_metering FROM account a "
+            "WHERE active_from <= %s AND (active_to IS NULL OR active_to >= %s) ORDER BY account_id", (start, end, start))]
         usage, have_market = _usage(pg, ch, profile, parts, accounts)
         run_id = pg.execute("INSERT INTO bill_run (period_start, period_end, profile) VALUES (%s, %s, %s) RETURNING bill_run_id",
                             (start, end, profile)).fetchone()[0]
@@ -447,7 +471,7 @@ def run(pg, ch, start, end, profile="strict"):
 
 
 def periods_to_run_again(pg):
-    """Periods already billed whose bills no longer fit the days their accounts were open, such as after late notice of a move."""
+    """Periods already billed whose bills no longer fit their accounts, such as after late notice of a move or a plan change."""
     return pg.execute(f"""
         WITH period AS (SELECT DISTINCT period_start AS first, period_end AS last FROM bill_run),
              present AS (SELECT b.*, r.period_start AS first, r.period_end AS last, detail ? 'cancelled' AS cancelled
@@ -458,5 +482,35 @@ def periods_to_run_again(pg):
         LEFT JOIN held h ON (h.account_id, h.first, h.last) = (a.account_id, p.first, p.last)
         WHERE CASE WHEN a.active_from > p.last OR a.active_to < p.first THEN NOT b.cancelled
                    WHEN b.bill_id IS NULL THEN h.account_id IS NULL
-                   ELSE b.cancelled OR (b.period_start, b.period_end) <> (greatest(a.active_from, p.first), least(a.active_to, p.last)) END
+                   ELSE b.cancelled OR b.detail->>'plan' <> {PLAN.replace('%s', 'p.first')} OR (b.period_start, b.period_end) <> (greatest(a.active_from, p.first), least(a.active_to, p.last)) END
         GROUP BY 1, 2 ORDER BY 1, 2""").fetchall()
+
+
+# ---- Power used with no account ---------------------------------------------
+
+def without_account(pg, ch, start, end, profile="strict"):
+    """Days in the period when a meter had no account, with the power used, largest first."""
+    gaps = pg.execute("""
+        SELECT m.meter_id, lower(gap), upper(gap) - 1,
+               (SELECT account_id FROM account p WHERE p.meter_id = m.meter_id AND p.active_to < lower(gap) ORDER BY p.active_to DESC LIMIT 1)
+        FROM meter m LEFT JOIN (SELECT meter_id, range_agg(daterange(active_from, active_to, '[]')) AS open FROM account GROUP BY 1) a USING (meter_id)
+        CROSS JOIN LATERAL unnest(datemultirange(daterange(%s, %s, '[]')) - coalesce(a.open, '{}')) AS gap""", (start, end)).fetchall()
+    if not gaps:
+        return []
+    ch.command("DROP TEMPORARY TABLE IF EXISTS gap")
+    ch.command("CREATE TEMPORARY TABLE gap (meter_id String, first_day Date, last_day Date)")
+    ch.insert("gap", [g[:3] for g in gaps], column_names=["meter_id", "first_day", "last_day"])
+    used = {(m, first): (kwh, days) for m, first, kwh, days in ch.query("""
+        SELECT meter_id, first_day, sumIf(x.2, x.1) AS kwh, countIf(x.1) AS days
+        FROM (SELECT meter_id, read_date, argMax((NOT arrayExists(s -> s NOT IN ('VAL', 'EST'), status), arraySum(arrayMap(v -> ifNull(v, 0), vals))), run_id) AS x
+              FROM vee_block WHERE profile = {profile:String} AND read_date BETWEEN {a:Date} AND {b:Date} AND channel = 'KWH_DEL'
+                AND meter_id IN (SELECT meter_id FROM gap) GROUP BY meter_id, read_date) AS r
+        INNER JOIN gap USING (meter_id) WHERE read_date BETWEEN first_day AND last_day GROUP BY meter_id, first_day""",
+        parameters={"profile": profile, "a": start, "b": end}).result_rows}
+    out = []
+    for meter, first, last, account in gaps:
+        kwh, days = used.get((meter, first), (Decimal(0), 0))
+        unread = (last - first).days + 1 - days
+        if kwh or unread:
+            out.append({"meter_id": meter, "first": first, "last": last, "kwh": str(kwh), "days_without_reads": unread, "previous_account": account})
+    return sorted(out, key=lambda g: (-Decimal(g["kwh"]), g["meter_id"], g["first"]))

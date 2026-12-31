@@ -1,6 +1,7 @@
 """Web API, plus the built interface from web/dist."""
 import os
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated
 
@@ -9,7 +10,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import auth, db, review
+from . import auth, billing, db, review
 
 app = FastAPI(title="open-mdm", docs_url=None, redoc_url=None, openapi_url=None)
 COOKIE = "mdm_session"
@@ -123,6 +124,16 @@ def bills(user: User, pg: Pg, run_id: int, q: Annotated[str, Field(max_length=50
         FROM bill WHERE bill_run_id = %s AND (starts_with(account_id, %s) OR starts_with(detail->>'meter_id', %s))
         ORDER BY account_id LIMIT 100""", (run_id, q.upper(), q.upper())).fetchall()
     return [dict(zip(("bill_id", "account_id", "meter_id", "rate_class", "kwh", "replaces", "total", "amount_due"), r)) for r in rows]
+
+
+@app.get("/api/bill-runs/{run_id}/no-account")
+def no_account(user: User, pg: Pg, ch: Ch, run_id: int):
+    """Power used in the run's period while a meter had no account. Totals, and the 200 largest."""
+    row = pg.execute("SELECT period_start, period_end, profile FROM bill_run WHERE bill_run_id = %s", (run_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "No such billing run")
+    gaps = billing.without_account(pg, ch, *row)
+    return {"meters": len({g["meter_id"] for g in gaps}), "kwh": str(sum(Decimal(g["kwh"]) for g in gaps)), "items": gaps[:200]}
 
 
 @app.get("/api/bills/{bill_id}")

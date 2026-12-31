@@ -21,6 +21,39 @@ const money = (v: string | number) => Number(v).toLocaleString("en-CA", { style:
 const amount = (v: string) => Number(v).toLocaleString("en-CA", { maximumFractionDigits: 3 });
 const count = (n: number, one: string) => `${n.toLocaleString("en-CA")} ${one}${n === 1 ? "" : "s"}`;
 
+type NoAccount = { meters: number; kwh: string; items: { meter_id: string; first: string; last: string; kwh: string; days_without_reads: number; previous_account: string | null }[] };
+
+function NoAccountView({ data, run }: { data: NoAccount; run: Run }) {
+  const days = (g: NoAccount["items"][number]) => (g.first === g.last ? g.first : `${g.first} to ${g.last}`);
+  return (
+    <article className="review">
+      <header>
+        <h2>Power used with no account</h2>
+        <p>{run.period_start} to {run.period_end}. Nobody is billed for these days until an account covers them.</p>
+      </header>
+      <div className="table tall charges">
+        <table>
+          <thead><tr><th>Meter</th><th className="wide">Days without an account</th><th className="wide">Previous account</th><th className="n">Energy used</th></tr></thead>
+          <tbody>
+            {data.items.map((g) => (
+              <tr key={g.meter_id + g.first}>
+                <td>
+                  {g.meter_id}
+                  <span className="muted dates narrow">{days(g)}</span>
+                  <span className="muted dates narrow">Previous account: {g.previous_account ?? "none"}</span>
+                  {g.days_without_reads > 0 && <span className="muted dates">{count(g.days_without_reads, "day")} without a usable read</span>}
+                </td>
+                <td className="wide">{days(g)}</td><td className="wide">{g.previous_account ?? "None"}</td><td className="n">{amount(g.kwh)} kWh</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {data.items.length === 200 && <p className="muted">Showing the 200 largest. For the full list, run: python -m openmdm no-account {run.period_start} {run.period_end}</p>}
+    </article>
+  );
+}
+
 function LineRow({ line: l }: { line: Line }) {
   const quantity = l.unit === "$" ? money(l.quantity) : `${amount(l.quantity)} ${l.unit}`;
   return (
@@ -110,10 +143,20 @@ export function Bills({ onError }: { onError: (e: unknown) => void }) {
   const [rows, setRows] = useState<Row[]>([]);
   const [open, setOpen] = useState<number | null>(null);
   const [bill, setBill] = useState<Bill | null>(null);
+  const [gaps, setGaps] = useState<NoAccount | null>(null);
+  const [showGaps, setShowGaps] = useState(false);
 
   useEffect(() => {
     api<Run[]>("/bill-runs").then((r) => { setRuns(r); setRun(r.find((x) => x.bills > 0) ?? r[0] ?? null); }).catch(onError);
   }, [onError]);
+  useEffect(() => {
+    setGaps(null);
+    setShowGaps(false);
+    if (!run) return;
+    let current = true;
+    api<NoAccount>(`/bill-runs/${run.bill_run_id}/no-account`).then((g) => current && setGaps(g)).catch(onError);
+    return () => { current = false; };
+  }, [run, onError]);
   useEffect(() => {
     if (!run) return;
     let current = true;
@@ -145,11 +188,12 @@ export function Bills({ onError }: { onError: (e: unknown) => void }) {
           <b>{count(run.bills, "bill")}, {money(run.amount_due)}</b>
           {run.corrections > 0 && <span>{count(run.corrections, "correction")}</span>}
           {run.held.map((h) => <span key={h.reason} className="muted">{count(h.accounts, "account")} held. {h.reason}</span>)}
+          {gaps && gaps.meters > 0 && <button aria-pressed={showGaps} onClick={() => setShowGaps(!showGaps)}>{count(gaps.meters, "meter")} with no account used {amount(gaps.kwh)} kWh</button>}
         </div>
         <ul>
           {rows.map((r) => (
             <li key={r.bill_id}>
-              <button aria-current={open === r.bill_id} onClick={() => setOpen(r.bill_id)}>
+              <button aria-current={!showGaps && open === r.bill_id} onClick={() => { setOpen(r.bill_id); setShowGaps(false); }}>
                 <span><b>{r.account_id}</b><span>{money(r.total)}</span></span>
                 <span className="muted">{r.meter_id}, {amount(r.kwh)} kWh{r.replaces ? ", correction" : ""}</span>
               </button>
@@ -158,7 +202,7 @@ export function Bills({ onError }: { onError: (e: unknown) => void }) {
           {rows.length === 100 && <li className="more muted">Showing the first 100. Search to find others.</li>}
         </ul>
       </nav>
-      <section>{bill ? <BillView bill={bill} onOpen={setOpen} /> : <p className="empty">No bills to show.</p>}</section>
+      <section>{showGaps && gaps ? <NoAccountView data={gaps} run={run} /> : bill ? <BillView bill={bill} onOpen={setOpen} /> : <p className="empty">No bills to show.</p>}</section>
     </main>
   );
 }

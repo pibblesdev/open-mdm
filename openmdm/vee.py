@@ -174,21 +174,23 @@ CURRENT = """(SELECT * FROM vee_block WHERE profile = {profile:String} AND read_
               ORDER BY run_id DESC LIMIT 1 BY read_date, meter_id, channel)"""
 
 
-def holidays(year):
-    """Ontario public holidays, which are estimated as Sundays."""
+def easter(year):
     a, b, c = year % 19, year // 100, year % 100
     h = (19 * a + b - b // 4 - (b - (b + 8) // 25 + 1) // 3 + 15) % 30
     k = (32 + 2 * (b % 4) + 2 * (c // 4) - h - c % 4) % 7
     m = (a + 11 * h + 22 * k) // 451
     month, day = divmod(h + k - 7 * m + 114, 31)
-    easter = date(year, month, day + 1)
+    return date(year, month, day + 1)
 
+
+def holidays(year):
+    """Ontario public holidays, which are estimated as Sundays."""
     def monday(month, nth):
         first = date(year, month, 1)
         return first + timedelta(days=(-first.weekday()) % 7 + 7 * (nth - 1))
 
     victoria = date(year, 5, 24)
-    return {date(year, 1, 1), monday(2, 3), easter - 2 * DAY, victoria - timedelta(days=victoria.weekday()),
+    return {date(year, 1, 1), monday(2, 3), easter(year) - 2 * DAY, victoria - timedelta(days=victoria.weekday()),
             date(year, 7, 1), monday(9, 1), monday(10, 2), date(year, 12, 25), date(year, 12, 26)}
 
 

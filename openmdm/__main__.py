@@ -1,9 +1,16 @@
 import argparse
+import csv
 import getpass
+import sys
 import time
 from datetime import date, timedelta
 
 from . import auth, billing, db, load, vee
+
+
+def say_what_to_run_again(pg):
+    for first, last, n in billing.periods_to_run_again(pg):
+        print(f"{n} accounts changed in a period already billed. Run it again: bill {first} {last}")
 
 
 def main():
@@ -17,10 +24,14 @@ def main():
     v.add_argument("end", type=date.fromisoformat, nargs="?")
     v.add_argument("--profile", default="strict")
     sub.add_parser("accounts", help="add or update accounts from a CSV").add_argument("file")
+    sub.add_parser("plans", help="record customers' price plan choices from a CSV").add_argument("file")
     sub.add_parser("prices", help="load hourly market prices from a CSV").add_argument("file")
     b = sub.add_parser("bill", help="bill every account for a period")
     b.add_argument("start", type=date.fromisoformat)
     b.add_argument("end", type=date.fromisoformat)
+    n = sub.add_parser("no-account", help="list power used while a meter had no account, as CSV")
+    n.add_argument("start", type=date.fromisoformat)
+    n.add_argument("end", type=date.fromisoformat)
     sub.add_parser("user", help="add a user, or change their password").add_argument("username")
     s = sub.add_parser("serve", help="run the web interface")
     s.add_argument("--host", default="127.0.0.1")
@@ -42,8 +53,16 @@ def main():
             print(load.load_file(pg, ch, path), flush=True)
     elif a.command == "accounts":
         print(db.register_accounts(pg, a.file), "accounts")
-        for first, last, n in billing.periods_to_run_again(pg):
-            print(f"{n} accounts changed in a period already billed. Run it again: bill {first} {last}")
+        say_what_to_run_again(pg)
+    elif a.command == "plans":
+        for account, plan, starts in db.register_plans(pg, a.file, billing.plan_start):
+            print(f"{account}: {plan} from the first billing period starting on or after {starts}")
+        say_what_to_run_again(pg)
+    elif a.command == "no-account":
+        rows = billing.without_account(pg, ch, a.start, a.end)
+        out = csv.DictWriter(sys.stdout, ["meter_id", "first", "last", "kwh", "days_without_reads", "previous_account"], lineterminator="\n")
+        out.writeheader()
+        out.writerows(rows)
     elif a.command == "prices":
         print(db.load_prices(pg, a.file), "hourly prices")
     elif a.command == "bill":

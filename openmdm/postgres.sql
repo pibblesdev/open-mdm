@@ -64,6 +64,14 @@ CREATE TABLE IF NOT EXISTS account (
     active_to    date CHECK (active_to >= active_from)
 );
 ALTER TABLE account ADD COLUMN IF NOT EXISTS net_metering boolean NOT NULL DEFAULT false;   -- has an agreement
+-- account.plan is the plan the account opened with. Later choices go here, and apply to billing periods starting on or after starts_on.
+CREATE TABLE IF NOT EXISTS plan_change (
+    account_id   text NOT NULL REFERENCES account,
+    received_on  date NOT NULL,                 -- when the customer's notice arrived
+    plan         text NOT NULL CHECK (plan IN ('tou', 'tiered', 'ulo')),
+    starts_on    date NOT NULL CHECK (starts_on > received_on),
+    PRIMARY KEY (account_id, received_on)
+);
 -- A meter has one account at a time. Checked at the end of a transaction, so a move can be saved in any order.
 CREATE EXTENSION IF NOT EXISTS btree_gist;
 DO $$ BEGIN
