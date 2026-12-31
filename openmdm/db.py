@@ -12,7 +12,7 @@ import psycopg
 HERE = Path(__file__).parent
 
 
-def _setting(name, default=None):
+def setting(name, default=None):
     if name in os.environ:
         return os.environ[name]
     env = HERE.parent / ".env"
@@ -27,19 +27,19 @@ def _setting(name, default=None):
 
 
 def database():
-    return _setting("MDM_DATABASE", "mdm")
+    return setting("MDM_DATABASE", "mdm")
 
 
 def postgres(name=None):
-    return psycopg.connect(host=_setting("POSTGRES_HOST", "127.0.0.1"), user="mdm",
-                           password=_setting("POSTGRES_PASSWORD"), dbname=name or database(),
+    return psycopg.connect(host=setting("POSTGRES_HOST", "127.0.0.1"), user="mdm",
+                           password=setting("POSTGRES_PASSWORD"), dbname=name or database(),
                            autocommit=True)
 
 
 def clickhouse(name=None):
     # Each client has its own session, which temporary tables need.
-    return clickhouse_connect.get_client(host=_setting("CLICKHOUSE_HOST", "127.0.0.1"), username="mdm",
-                                         password=_setting("CLICKHOUSE_PASSWORD"),
+    return clickhouse_connect.get_client(host=setting("CLICKHOUSE_HOST", "127.0.0.1"), username="mdm",
+                                         password=setting("CLICKHOUSE_PASSWORD"),
                                          database=name or database())
 
 

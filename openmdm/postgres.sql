@@ -39,8 +39,12 @@ CREATE TABLE IF NOT EXISTS vee_run (
 );
 CREATE TABLE IF NOT EXISTS app_user (
     username       text PRIMARY KEY,
-    password_hash  text NOT NULL
+    password_hash  text                          -- none for people who only sign in with Google
 );
+ALTER TABLE app_user ALTER COLUMN password_hash DROP NOT NULL;
+-- The email is only used for the first sign-in. After that Google's permanent ID decides, as emails can change hands.
+ALTER TABLE app_user ADD COLUMN IF NOT EXISTS google_email text UNIQUE;
+ALTER TABLE app_user ADD COLUMN IF NOT EXISTS google_sub text UNIQUE;
 CREATE TABLE IF NOT EXISTS app_session (
     token_hash  text PRIMARY KEY,
     username    text NOT NULL REFERENCES app_user ON DELETE CASCADE,

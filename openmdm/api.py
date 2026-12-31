@@ -6,14 +6,14 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import accounts, auth, billing, db, review
+from . import accounts, auth, billing, db, google, review
 
-app = FastAPI(title="open-mdm", docs_url=None, redoc_url=None, openapi_url=None)
-COOKIE = "mdm_session"
+app = FastAPI(title="Open MDM", docs_url=None, redoc_url=None, openapi_url=None)
+COOKIE, TICKET = "mdm_session", "mdm_google"
 
 
 def get_pg():
@@ -58,9 +58,46 @@ def sign_in(body: Credentials, pg: Pg, response: Response):
     token = auth.sign_in(pg, body.username, body.password)
     if not token:
         raise HTTPException(401, "Wrong username or password")
-    response.set_cookie(COOKIE, token, max_age=auth.SESSION_HOURS * 3600, httponly=True, samesite="strict",
-                        secure=os.environ.get("MDM_HTTPS") == "1")
+    remember(response, token)
     return {"username": body.username}
+
+
+def remember(response, token):
+    response.set_cookie(COOKIE, token, max_age=auth.SESSION_HOURS * 3600, httponly=True, samesite="strict", secure=https())
+
+
+def https():
+    return os.environ.get("MDM_HTTPS") == "1"
+
+
+@app.get("/api/sign-in-options")
+def sign_in_options():
+    return {"google": google.settings() is not None}
+
+
+@app.get("/api/google")
+def google_start():
+    if not google.settings():
+        raise HTTPException(404, "Google sign-in isn't set up")
+    url, ticket = google.start(google.settings()[0])
+    response = RedirectResponse(url, 303)
+    # Lax, because the browser comes back from another site.
+    response.set_cookie(TICKET, ticket, max_age=google.MINUTES * 60, path="/api/google", httponly=True, samesite="lax", secure=https())
+    return response
+
+
+@app.get("/api/google/return")
+def google_return(pg: Pg, code: str = "", state: str = "", mdm_google: Annotated[str | None, Cookie()] = None):
+    if not google.settings():
+        raise HTTPException(404, "Google sign-in isn't set up")
+    try:
+        token = google.finish(pg, *google.settings(), code, state, mdm_google)
+        response = RedirectResponse("/", 303)
+        remember(response, token)
+    except google.Failed as e:
+        response = RedirectResponse(f"/?google={e}", 303)
+    response.delete_cookie(TICKET, path="/api/google")
+    return response
 
 
 @app.get("/api/session")

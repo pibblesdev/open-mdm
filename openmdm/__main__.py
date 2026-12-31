@@ -5,7 +5,7 @@ import sys
 import time
 from datetime import date, timedelta
 
-from . import accounts, auth, billing, db, load, review, vee
+from . import accounts, auth, billing, db, google, load, review, vee
 
 
 def say_what_to_run_again(pg):
@@ -32,7 +32,9 @@ def main():
     n = sub.add_parser("no-account", help="list power used while a meter had no account, as CSV")
     n.add_argument("start", type=date.fromisoformat)
     n.add_argument("end", type=date.fromisoformat)
-    sub.add_parser("user", help="add a user, or change their password").add_argument("username")
+    u = sub.add_parser("user", help="add a user, or change how they sign in")
+    u.add_argument("username")
+    u.add_argument("--google", metavar="EMAIL", help="let them sign in with this Google account, instead of setting a password")
     s = sub.add_parser("serve", help="run the web interface")
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=8000)
@@ -67,6 +69,8 @@ def main():
         print(db.load_prices(pg, a.file), "hourly prices")
     elif a.command == "bill":
         print(billing.run(pg, ch, a.start, a.end))
+    elif a.command == "user" and a.google:
+        google.allow(pg, a.username, a.google)
     elif a.command == "user":
         password = getpass.getpass("New password: ")
         if len(password) < 12 or password != getpass.getpass("Repeat it: "):

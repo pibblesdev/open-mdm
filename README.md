@@ -1,9 +1,84 @@
-# open-mdm
+<img src="web/public/logo.svg" alt="" width="96">
 
-**Alpha: for trying out, not for real customers.** What's left is in [TODO.md](TODO.md).
+# Open MDM
 
-Open-source meter data management for utilities, built around Ontario's rules. File loading, VEE,
-read review, accounts and billing work. There is no IESO export yet, and nothing here has been certified for real billing.
+**Your electricity meter sends in a reading every hour. Open MDM checks those readings, repairs the bad ones and turns them into a bill.**
+
+It's an open-source meter data management system (MDM): the software an electric utility runs between its smart meters and
+its customers' bills. This one is built around Ontario's rules.
+
+> **Alpha: for trying out, not for real customers.** All the meters, readings and customers here are made up. What's left to build is in [TODO.md](TODO.md).
+
+![The Review page: a chart of one day's readings, with a suspicious one in orange waiting for a decision](docs/review.png)
+*The system found a reading that looks wrong (orange) and is asking a person to decide. The green line is what's typical for that customer.*
+
+## Why utilities need this
+
+Someone used to visit your meter every month or two, and your bill was one number minus another. A smart meter reports
+how much you used in every hour, and businesses are often measured every 15 minutes. That makes it possible to charge less
+overnight and more at suppertime, but it creates two problems:
+
+- **There's a lot of data.** 100,000 homes with hourly readings produce 2.4 million numbers a day, or almost 900 million a year.
+- **Some of it is wrong.** Meters lose their connection, skip hours, or report impossible values. If nobody catches that,
+  a customer gets a bill that's wrong.
+
+## What it does
+
+1. **Collects** the files of readings that meters produce, and keeps every version it receives.
+2. **Checks** each reading. Is an hour missing? Is there a sudden spike? Do the hours add up to what the meter's own running total says?
+3. **Fills the gaps** with an estimate based on the same customer's use on similar days, and labels it as an estimate.
+4. **Asks a person** when it can't settle a problem by itself. Staff see the reading on a chart, make a decision and give a reason.
+5. **Calculates the bill**, including time-of-use or tiered prices, delivery charges, tax and rebates. It also handles people
+   moving in or out, changing price plans, or sending solar power back to the grid.
+
+![The Bills page: one customer's bill, broken down into electricity, delivery and other charges](docs/bills.png)
+*A finished bill, with every charge explained. All the customers here are made up.*
+
+Steps 2 to 4 are known in the industry as **VEE: validation, estimation and editing**. They're the heart of the system.
+
+**For example:** a meter goes quiet from 5 to 8 p.m. When it reconnects, its running total shows that 6 kWh (kilowatt-hours, the unit
+electricity is sold in) were used in those three hours. Open MDM looks at the customer's usual evenings and shares the 6 kWh
+across the three hours in the same pattern. The day still adds up exactly, and each hour's share is charged at that hour's price.
+
+## What makes it trustworthy
+
+- **Readings and bills are never overwritten.** Corrections are added as new versions, so you can always see what a bill was based on, and who changed what.
+- **Doubtful readings don't get billed.** With the default settings, a suspicious reading waits until it's been estimated or a person has reviewed it.
+- **The math is checked against published examples.** For three types of customer, it matches the sample bills published by
+  Festival Hydro, an Ontario utility, to within 3 cents
+  (leaving out transmission charges for the largest type, as its sample does). This project isn't affiliated with or endorsed by Festival Hydro.
+
+## Where it stands
+
+Loading files, checking and estimating, staff review, customer accounts and billing all work, with a web interface for staff.
+It can't yet send data to Ontario's central meter data system, which is run by the IESO, the province's grid operator. Nothing
+here has been certified for real billing.
+
+It's built with Python, React, ClickHouse (a database made for huge volumes of data, used for the readings) and Postgres
+(for accounts and bills).
+
+The rest of this page is for people who want to run it or look under the hood.
+
+## Glossary
+
+| Term | What it means |
+|---|---|
+| **MDM** | Meter data management: collecting, checking and storing meter readings so they can be billed |
+| **VEE** | Validation, estimation and editing: checking readings, filling gaps, and letting a person fix what's left |
+| **IESO** | Independent Electricity System Operator. It runs Ontario's power grid and the central system that smart meter data goes to |
+| **OEB** | Ontario Energy Board. It regulates utilities and approves the rates they charge |
+| **Interval** | One slice of time a meter measures, such as an hour or 15 minutes |
+| **Register** | The meter's running total, like a car's odometer. The intervals should add up to how much it moved |
+| **kWh and kW** | kWh is how much electricity was used. kW is how fast it was being used at one moment |
+| **Demand** | A customer's highest kW in a billing period. Larger businesses pay for it, because the grid has to be big enough for their peak |
+| **Rate class** | The type of customer, such as residential or small business. It decides which delivery rates apply |
+| **Time-of-use** | A price plan where electricity costs more at busy times of day |
+| **Ultra-low overnight** | A price plan with very cheap power overnight and a higher price at suppertime on weekdays |
+| **Tiered** | A price plan with one price up to a monthly limit, and a higher price after that |
+| **Market price** | What larger businesses pay: a price that changes every hour |
+| **Net metering** | Customers with solar panels get credit for the power they send back to the grid |
+| **Class A** | Very large customers whose share of certain system costs depends on their use at the grid's busiest hours |
+| **Retailer contract** | A deal to buy electricity from a separate company, not at the regulated price |
 
 ## Run it
 
@@ -35,6 +110,16 @@ Then the web interface, which needs Node 20.19 or newer to build:
 ```
 
 It only listens on this machine. To let others in, put it behind HTTPS and set `MDM_HTTPS=1`.
+
+### Sign in with Google (optional)
+
+1. In the [Google Cloud console](https://console.cloud.google.com/auth/clients), create a project and an OAuth client of type "Web application".
+2. Add `http://localhost:8000/api/google/return` as an authorized redirect URI. If you use another address, set `MDM_URL` to it and
+   change the URI to match.
+3. Put the client ID and secret in `.env` as `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. Never commit them.
+4. Give each person access: `.venv/bin/python -m openmdm user THEIR_NAME --google THEIR_EMAIL`. Anyone else is turned away.
+
+If you installed an earlier version, run `.venv/bin/python -m openmdm init` first to update the database.
 
 ## How it works
 

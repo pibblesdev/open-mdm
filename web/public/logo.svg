@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="126 126 1680 1680">
+  <g fill="none" stroke="#226fd0" stroke-linecap="round">
+    <circle cx="966" cy="966" r="785" stroke-width="81"/>
+    <path stroke-width="69" d="M966 186L966 385M1356 291L1256 463M1641 576L1469 676M1746 966L1547 966M1641 1356L1469 1256M1356 1641L1256 1469M966 1746L966 1547M576 1641L676 1469M291 1356L463 1257M186 966L385 966M291 576L463 676M576 291L675 463"/>
+    <path stroke-width="53" d="M1168 213L1129 359M1518 414L1410 522M1719 764L1573 803M1719 1168L1573 1129M1518 1518L1410 1410M1168 1719L1129 1573M764 1719L803 1573M414 1518L522 1410M213 1168L359 1129M213 764L359 803M414 414L522 522M764 213L803 359"/>
+  </g>
+  <rect x="604" y="950" width="93" height="249" rx="20" fill="#226fd0"/>
+  <rect x="762" y="793" width="93" height="406" rx="20" fill="#226fd0"/>
+  <rect x="920" y="885" width="93" height="314" rx="20" fill="#226fd0"/>
+  <rect x="1078" y="672" width="93" height="527" rx="20" fill="#f27030"/>
+  <rect x="1236" y="825" width="93" height="374" rx="20" fill="#226fd0"/>
+</svg>

@@ -1,4 +1,4 @@
-"""Password sign-in with server-side sessions."""
+"""Sign-in with a password or Google, and server-side sessions."""
 import hashlib
 import hmac
 import secrets
@@ -13,7 +13,7 @@ def _hash(password, salt):
 def set_password(pg, username, password):
     salt = secrets.token_bytes(16)
     with pg.transaction():
-        pg.execute("INSERT INTO app_user VALUES (%s, %s) ON CONFLICT (username) DO UPDATE "
+        pg.execute("INSERT INTO app_user (username, password_hash) VALUES (%s, %s) ON CONFLICT (username) DO UPDATE "
                    "SET password_hash = excluded.password_hash", (username, f"{salt.hex()}${_hash(password, salt)}"))
         pg.execute("DELETE FROM app_session WHERE username = %s", (username,))
 
@@ -21,9 +21,13 @@ def set_password(pg, username, password):
 def sign_in(pg, username, password):
     row = pg.execute("SELECT password_hash FROM app_user WHERE username = %s", (username,)).fetchone()
     # Hash even for unknown users, so response time doesn't reveal who exists.
-    salt, expected = (row[0] if row else "00$").split("$")
+    salt, expected = (row and row[0] or "00$").split("$")
     if not hmac.compare_digest(_hash(password, bytes.fromhex(salt)), expected):
         return None
+    return _start_session(pg, username)
+
+
+def _start_session(pg, username):
     token = secrets.token_urlsafe(32)
     pg.execute("DELETE FROM app_session WHERE expires_at < now()")
     pg.execute("INSERT INTO app_session VALUES (%s, %s, now() + make_interval(hours => %s))",
