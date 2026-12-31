@@ -3,7 +3,7 @@ import getpass
 import time
 from datetime import date, timedelta
 
-from . import auth, db, load, vee
+from . import auth, billing, db, load, vee
 
 
 def main():
@@ -16,6 +16,11 @@ def main():
     v.add_argument("start", type=date.fromisoformat)
     v.add_argument("end", type=date.fromisoformat, nargs="?")
     v.add_argument("--profile", default="strict")
+    sub.add_parser("accounts", help="add or update accounts from a CSV").add_argument("file")
+    sub.add_parser("prices", help="load hourly market prices from a CSV").add_argument("file")
+    b = sub.add_parser("bill", help="bill every account for a period")
+    b.add_argument("start", type=date.fromisoformat)
+    b.add_argument("end", type=date.fromisoformat)
     sub.add_parser("user", help="add a user, or change their password").add_argument("username")
     s = sub.add_parser("serve", help="run the web interface")
     s.add_argument("--host", default="127.0.0.1")
@@ -29,11 +34,18 @@ def main():
     pg, ch = db.postgres(), db.clickhouse()
     if a.command == "init":
         db.init(pg, ch)
+        billing.load_tariffs(pg)
     elif a.command == "meters":
         print("%d meters, %d channels" % db.register_meters(pg, ch, a.file))
     elif a.command == "load":
         for path in a.files:
             print(load.load_file(pg, ch, path), flush=True)
+    elif a.command == "accounts":
+        print(db.register_accounts(pg, a.file), "accounts")
+    elif a.command == "prices":
+        print(db.load_prices(pg, a.file), "hourly prices")
+    elif a.command == "bill":
+        print(billing.run(pg, ch, a.start, a.end))
     elif a.command == "user":
         password = getpass.getpass("New password: ")
         if len(password) < 12 or password != getpass.getpass("Repeat it: "):

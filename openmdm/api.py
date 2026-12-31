@@ -100,6 +100,41 @@ def decide(user: User, pg: Pg, ch: Ch, d: date, meter: str, channel: str, body: 
                                     body.reason, body.allow_mismatch)}
 
 
+@app.get("/api/bill-runs")
+def bill_runs(user: User, pg: Pg):
+    runs = pg.execute("""
+        SELECT r.bill_run_id, r.period_start, r.period_end, r.created_at, count(b.bill_id), count(b.replaces),
+               coalesce(sum(b.amount_due), 0)::text
+        FROM bill_run r LEFT JOIN bill b USING (bill_run_id) GROUP BY 1 ORDER BY 1 DESC LIMIT 50""").fetchall()
+    holds = pg.execute("SELECT bill_run_id, reason, count(*) FROM bill_hold WHERE bill_run_id = ANY(%s) GROUP BY 1, 2 ORDER BY 3 DESC",
+                       ([r[0] for r in runs],)).fetchall()
+    names = ("bill_run_id", "period_start", "period_end", "created_at", "bills", "corrections", "amount_due")
+    return [dict(zip(names, r)) | {"held": [{"reason": h[1], "accounts": h[2]} for h in holds if h[0] == r[0]]} for r in runs]
+
+
+BILL = ("bill_id", "account_id", "period_start", "period_end", "replaces", "detail", "total", "amount_due")
+
+
+@app.get("/api/bill-runs/{run_id}/bills")
+def bills(user: User, pg: Pg, run_id: int, q: Annotated[str, Field(max_length=50)] = ""):
+    """The first 100 bills in a run whose account or meter number starts with q."""
+    rows = pg.execute("""
+        SELECT bill_id, account_id, detail->>'meter_id', detail->>'rate_class', detail->>'kwh', replaces, total::text, amount_due::text
+        FROM bill WHERE bill_run_id = %s AND (starts_with(account_id, %s) OR starts_with(detail->>'meter_id', %s))
+        ORDER BY account_id LIMIT 100""", (run_id, q.upper(), q.upper())).fetchall()
+    return [dict(zip(("bill_id", "account_id", "meter_id", "rate_class", "kwh", "replaces", "total", "amount_due"), r)) for r in rows]
+
+
+@app.get("/api/bills/{bill_id}")
+def bill(user: User, pg: Pg, bill_id: int):
+    row = pg.execute(f"SELECT {', '.join(BILL)} FROM bill WHERE bill_id = %s", (bill_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "No such bill")
+    replaced_by = pg.execute("SELECT bill_id FROM bill WHERE replaces = %s", (bill_id,)).fetchone()
+    out = dict(zip(BILL, row))
+    return out | {"total": str(out["total"]), "amount_due": str(out["amount_due"]), "replaced_by": replaced_by and replaced_by[0]}
+
+
 DIST = Path(__file__).parent.parent / "web" / "dist"
 if DIST.exists():
     app.mount("/", StaticFiles(directory=DIST, html=True))

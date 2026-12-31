@@ -1,0 +1,34 @@
+{
+  "code": "ontario-rpp",
+  "rate_class": "prices",
+  "effective_from": "2026-11-01",
+  "effective_to": "2027-10-31",
+  "source": "Ontario Energy Board, Regulated Price Plan prices effective November 1, 2026; Ontario Electricity Rebate 15.7% from the same date",
+  "tou": {
+    "off": "0.091",
+    "mid": "0.146",
+    "on": "0.189"
+  },
+  "ulo": {
+    "night": "0.037",
+    "off": "0.091",
+    "mid": "0.146",
+    "on": "0.377"
+  },
+  "tiered": {
+    "first": "0.112",
+    "rest": "0.132",
+    "threshold_kwh": {
+      "residential": {
+        "winter": 1000,
+        "summer": 600
+      },
+      "other": {
+        "winter": 750,
+        "summer": 750
+      }
+    }
+  },
+  "hst": "0.13",
+  "rebate": "0.157"
+}

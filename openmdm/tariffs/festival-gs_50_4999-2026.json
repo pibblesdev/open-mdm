@@ -1,0 +1,24 @@
+{
+  "code": "festival-gs_50_4999",
+  "rate_class": "gs_50_4999",
+  "effective_from": "2026-01-01",
+  "effective_to": "2026-12-31",
+  "source": "Festival Hydro Inc., Tariff of Rates and Charges effective January 1, 2026 (Ontario Energy Board, EB-2025-0039)",
+  "loss_factor": "1.0263",
+  "rebate": false,
+  "charges": [
+    {"label": "Service charge", "group": "delivery", "basis": "month", "rate": "282.86"},
+    {"label": "Distribution", "group": "delivery", "basis": "kw", "rate": "3.4377"},
+    {"label": "Low voltage service", "group": "delivery", "basis": "kw", "rate": "0.2355"},
+    {"label": "Global adjustment account rider", "group": "delivery", "basis": "kwh", "rate": "0.0047", "only": "market"},
+    {"label": "Deferral and variance accounts rider (a)", "group": "delivery", "basis": "kw", "rate": "0.7226"},
+    {"label": "Deferral and variance accounts rider (b)", "group": "delivery", "basis": "kw", "rate": "1.0022"},
+    {"label": "Capacity based recovery account rider", "group": "delivery", "basis": "kw", "rate": "0.1729"},
+    {"label": "Transmission network", "group": "delivery", "basis": "kw", "rate": "4.7713"},
+    {"label": "Transmission connection", "group": "delivery", "basis": "kw", "rate": "2.7540"},
+    {"label": "Wholesale market service", "group": "regulatory", "basis": "kwh_loss", "rate": "0.0041"},
+    {"label": "Capacity based recovery", "group": "regulatory", "basis": "kwh_loss", "rate": "0.0006"},
+    {"label": "Rural or remote rate protection", "group": "regulatory", "basis": "kwh_loss", "rate": "0.0006"},
+    {"label": "Standard supply service", "group": "regulatory", "basis": "month", "rate": "0.25"}
+  ]
+}

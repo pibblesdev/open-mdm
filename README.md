@@ -1,7 +1,7 @@
 # open-mdm
 
-Open-source meter data management for utilities. Early development: file loading, VEE and the review screen
-work; there is no billing or IESO export yet.
+Open-source meter data management for utilities. Early development: file loading, VEE, the review screen
+and billing work; there is no IESO export yet, and nothing here has been certified for real billing.
 
 ## Run it
 
@@ -16,6 +16,11 @@ python3 tools/generate_reads.py --start 2026-11-26 --days 35     # synthetic dat
 .venv/bin/python -m openmdm load data/raw/*.csv
 .venv/bin/python -m openmdm vee 2026-11-26 2026-12-30             # add --profile ontario to compare
 .venv/bin/python tools/score_vee.py 2026-12-10 2026-12-29
+
+python3 tools/generate_accounts.py                                # synthetic accounts and market prices
+.venv/bin/python -m openmdm accounts data/accounts.csv
+.venv/bin/python -m openmdm prices data/market_prices.csv
+.venv/bin/python -m openmdm bill 2026-11-28 2026-12-27
 .venv/bin/python -m pytest
 ```
 
@@ -40,6 +45,9 @@ It only listens on this machine. To let others in, put it behind HTTPS and set `
 
 - A review decision is saved as a new version with its author and reason. Rerunning VEE keeps it, unless a
   newer file has replaced that read.
+- Rates are in `openmdm/tariffs`, each with its source and dates. Loaded rates can't be edited, only superseded.
+- Bills are never changed. Billing a period again creates a correction for any account whose reads or rates changed,
+  and `bill_read` records which version of each read was used. An account that can't be billed correctly is held with a reason.
 
 ## Known gaps
 
@@ -50,3 +58,16 @@ It only listens on this machine. To let others in, put it behind HTTPS and set `
   and transformer multipliers are not supported yet.
 - When a meter is silent for several days in a row, those days are estimated without register scaling.
 - All days are 24 hours at UTC-5.
+- Billing doesn't yet handle net metering, retailer contracts, Class A customers, moves partway through a period, or periods
+  that cross a rate or season change. The included delivery rates end on December 31, 2027.
+- These billing rules are our assumptions and need a utility's confirmation: 28 to 33 days counts as one month and other periods
+  are prorated by 30 days; demand is the highest single interval in kW, not kVA; every residential and small business account
+  gets the Ontario Electricity Rebate; days run midnight to midnight at UTC-5, while prices follow local time.
+
+## Licence
+
+Copyright (C) 2026 Pibbles
+
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General Public
+License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
+It comes with no warranty. See [LICENSE](LICENSE).

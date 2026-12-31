@@ -73,3 +73,12 @@ FROM (
     WHERE profile = {profile:String} AND read_date BETWEEN {from:Date} AND {to:Date}
     ORDER BY run_id DESC LIMIT 1 BY read_date, meter_id, channel
 ) ARRAY JOIN vals AS v, status AS s, method AS m, fail AS f, arrayEnumerate(vals) AS i;
+
+-- Which version of each day's reads a billing run used.
+CREATE TABLE IF NOT EXISTS bill_read (
+    bill_run_id  UInt64,
+    meter_id     String,
+    channel      LowCardinality(String),
+    read_date    Date,
+    run_id       UInt64
+) ENGINE = MergeTree ORDER BY (bill_run_id, meter_id, channel, read_date);

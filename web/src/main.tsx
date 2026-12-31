@@ -1,6 +1,7 @@
 import { type FormEvent, StrictMode, useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { api, ApiError, channelName, type Queue, type QueueItem, type Read, readPath, reasonHeld } from "./api";
+import { Bills } from "./Bills";
 import { Review } from "./Review";
 import "./style.css";
 
@@ -28,36 +29,28 @@ function SignIn({ onDone }: { onDone: (name: string) => void }) {
   );
 }
 
-function Workspace({ user, onSignOut }: { user: string; onSignOut: () => void }) {
+function ReviewQueue({ onError }: { onError: (e: unknown) => void }) {
   const [days, setDays] = useState(30);
   const [filter, setFilter] = useState("");
   const [queue, setQueue] = useState<Queue | null>(null);
   const [selected, setSelected] = useState<QueueItem | null>(null);
   const [read, setRead] = useState<Read | null>(null);
-  const [error, setError] = useState("");
-
-  const failed = useCallback((e: unknown) => {
-    if (e instanceof ApiError && e.status === 401) onSignOut();
-    else setError((e as Error).message);
-  }, [onSignOut]);
-
   useEffect(() => {
     let current = true;
     api<Queue>(`/queue?days=${days}`).then((q) => {
       if (!current) return;
       setQueue(q);
-      setError("");
       setSelected((s) => (s && q.items.some((i) => same(i, s)) ? s : q.items[0] ?? null));
-    }).catch(failed);
+    }).catch(onError);
     return () => { current = false; };
-  }, [days, failed]);
+  }, [days, onError]);
 
   const open = useCallback((item: QueueItem | null) => {
     let current = true;
     setRead(null);
-    if (item) api<Read>(readPath(item)).then((r) => current && setRead(r)).catch(failed);
+    if (item) api<Read>(readPath(item)).then((r) => current && setRead(r)).catch(onError);
     return () => { current = false; };
-  }, [failed]);
+  }, [onError]);
   useEffect(() => open(selected), [selected, open]);
 
   const reasons = [...new Set(queue?.items.map((i) => reasonHeld(i.fail_bits)))].sort();
@@ -70,11 +63,6 @@ function Workspace({ user, onSignOut }: { user: string; onSignOut: () => void })
   }
 
   return (
-    <>
-      <header className="top">
-        <h1>open-mdm</h1><span className="grow" /><span>{user}</span>
-        <button onClick={() => api("/session", "DELETE").finally(onSignOut)}>Sign out</button>
-      </header>
       <main>
         <nav aria-label="Reads to review">
           <div className="filters">
@@ -100,11 +88,32 @@ function Workspace({ user, onSignOut }: { user: string; onSignOut: () => void })
           </ul>
         </nav>
         <section>
-          {error && <p className="note" role="alert">{error}</p>}
           {read ? <Review key={`${readPath(read)}/${read.run_id}`} read={read} onSaved={saved} onReload={() => open(selected)} />
             : queue && !selected && <p className="empty">{queue.to ? "Nothing needs review in this period." : "No meter files have been loaded yet."}</p>}
         </section>
       </main>
+  );
+}
+
+function Workspace({ user, onSignOut }: { user: string; onSignOut: () => void }) {
+  const [page, setPage] = useState<"review" | "bills">("review");
+  const [error, setError] = useState("");
+  const failed = useCallback((e: unknown) => {
+    if (e instanceof ApiError && e.status === 401) onSignOut();
+    else setError((e as Error).message);
+  }, [onSignOut]);
+  const show = (next: "review" | "bills") => { setPage(next); setError(""); };
+  return (
+    <>
+      <header className="top">
+        <h1>open-mdm</h1>
+        <button className="tab" aria-current={page === "review"} onClick={() => show("review")}>Review</button>
+        <button className="tab" aria-current={page === "bills"} onClick={() => show("bills")}>Bills</button>
+        <span className="grow" /><span className="who">{user}</span>
+        <button onClick={() => api("/session", "DELETE").finally(onSignOut)}>Sign out</button>
+      </header>
+      {error && <p className="note banner" role="alert">{error}</p>}
+      {page === "review" ? <ReviewQueue onError={failed} /> : <Bills onError={failed} />}
     </>
   );
 }

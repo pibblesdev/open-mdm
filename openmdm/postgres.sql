@@ -46,3 +46,53 @@ CREATE TABLE IF NOT EXISTS app_session (
     username    text NOT NULL REFERENCES app_user ON DELETE CASCADE,
     expires_at  timestamptz NOT NULL
 );
+-- Rates are never edited in place: a change is a new row with its own dates.
+CREATE TABLE IF NOT EXISTS tariff (
+    code            text NOT NULL,
+    rate_class      text NOT NULL,       -- 'prices' for province-wide electricity prices
+    effective_from  date NOT NULL,
+    effective_to    date NOT NULL CHECK (effective_to >= effective_from),
+    params          jsonb NOT NULL,
+    PRIMARY KEY (code, effective_from)
+);
+CREATE TABLE IF NOT EXISTS account (
+    account_id   text PRIMARY KEY,
+    meter_id     text NOT NULL REFERENCES meter,
+    rate_class   text NOT NULL,
+    plan         text NOT NULL CHECK (plan IN ('tou', 'tiered', 'ulo', 'market')),
+    active_from  date NOT NULL,
+    active_to    date CHECK (active_to >= active_from)
+);
+CREATE TABLE IF NOT EXISTS market_price (
+    price_date  date NOT NULL,
+    hour        int  NOT NULL CHECK (hour BETWEEN 0 AND 23),   -- hour of the read day, UTC-5
+    price       numeric NOT NULL,                              -- $/kWh, including global adjustment
+    PRIMARY KEY (price_date, hour)
+);
+CREATE TABLE IF NOT EXISTS bill_run (
+    bill_run_id   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    period_start  date NOT NULL,
+    period_end    date NOT NULL CHECK (period_end >= period_start),
+    profile       text NOT NULL,
+    created_at    timestamptz NOT NULL DEFAULT now()
+);
+-- Bills are never changed. A correction is a new bill that replaces an earlier one.
+CREATE TABLE IF NOT EXISTS bill (
+    bill_id       bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    bill_run_id   bigint NOT NULL REFERENCES bill_run,
+    account_id    text NOT NULL REFERENCES account,
+    period_start  date NOT NULL,
+    period_end    date NOT NULL,
+    replaces      bigint UNIQUE REFERENCES bill,
+    detail        jsonb NOT NULL,          -- usage, lines and rate versions
+    total         numeric(14, 2) NOT NULL,
+    amount_due    numeric(14, 2) NOT NULL  -- for a correction, the difference from the bill it replaces
+);
+CREATE UNIQUE INDEX IF NOT EXISTS bill_original ON bill (account_id, period_start) WHERE replaces IS NULL;
+CREATE INDEX IF NOT EXISTS bill_run_bills ON bill (bill_run_id);
+CREATE TABLE IF NOT EXISTS bill_hold (
+    bill_run_id  bigint NOT NULL REFERENCES bill_run,
+    account_id   text NOT NULL REFERENCES account,
+    reason       text NOT NULL,
+    PRIMARY KEY (bill_run_id, account_id)
+);

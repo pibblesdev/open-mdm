@@ -1,0 +1,124 @@
+import { useEffect, useState } from "react";
+import { api } from "./api";
+
+type Run = {
+  bill_run_id: number; period_start: string; period_end: string; created_at: string; bills: number; corrections: number;
+  amount_due: string; held: { reason: string; accounts: number }[];
+};
+type Row = { bill_id: number; account_id: string; meter_id: string; rate_class: string; kwh: string; replaces: number | null; total: string; amount_due: string };
+type Line = { group: string; label: string; quantity: string; unit: string; rate: string; amount: string };
+type Bill = {
+  bill_id: number; account_id: string; period_start: string; period_end: string; replaces: number | null; replaced_by: number | null;
+  total: string; amount_due: string;
+  detail: { meter_id: string; rate_class: string; plan: string; kwh: string; kw: string; lines: Line[]; subtotal: string; hst: string; rebate: string; rates: [string, string][] };
+};
+
+const CLASSES: Record<string, string> = { residential: "Residential", gs_lt_50: "Small business", gs_50_4999: "Business, 50 kW or more" };
+const PLANS: Record<string, string> = { tou: "Time-of-use", tiered: "Tiered", ulo: "Ultra-low overnight", market: "Market price" };
+const GROUPS = [["electricity", "Electricity"], ["delivery", "Delivery"], ["regulatory", "Regulatory charges"]];
+const money = (v: string | number) => Number(v).toLocaleString("en-CA", { style: "currency", currency: "CAD" });
+const amount = (v: string) => Number(v).toLocaleString("en-CA", { maximumFractionDigits: 3 });
+const count = (n: number, one: string) => `${n.toLocaleString("en-CA")} ${one}${n === 1 ? "" : "s"}`;
+
+function BillView({ bill, onOpen }: { bill: Bill; onOpen: (id: number) => void }) {
+  const d = bill.detail;
+  return (
+    <article className="review">
+      <header>
+        <h2>{bill.account_id}</h2>
+        <p>{bill.period_start} to {bill.period_end}. {CLASSES[d.rate_class] ?? d.rate_class}, {PLANS[d.plan]}. Meter {d.meter_id}.</p>
+      </header>
+      {bill.replaced_by && <p className="note">This bill was corrected. <button onClick={() => onOpen(bill.replaced_by!)}>Open the correction</button></p>}
+      {bill.replaces && <p className="note">This corrects an earlier bill. <button onClick={() => onOpen(bill.replaces!)}>Open the earlier bill</button></p>}
+      <dl className="facts">
+        <div><dt>{bill.replaces ? "Corrected total" : "Total"}</dt><dd>{money(bill.total)}</dd></div>
+        {bill.replaces && <div><dt>{Number(bill.amount_due) < 0 ? "Credit to customer" : "Extra to pay"}</dt><dd>{money(Math.abs(Number(bill.amount_due)))}</dd></div>}
+        <div><dt>Energy used</dt><dd>{amount(d.kwh)} kWh</dd></div>
+        <div><dt>Highest demand</dt><dd>{amount(d.kw)} kW</dd></div>
+      </dl>
+      <div className="table tall">
+        <table>
+          <thead><tr><th>Charge</th><th className="n">Quantity</th><th className="n">Rate</th><th className="n">Amount</th></tr></thead>
+          {GROUPS.map(([key, name]) => {
+            const lines = d.lines.filter((l) => l.group === key);
+            return (
+              <tbody key={key}>
+                <tr className="group"><th colSpan={3} scope="rowgroup">{name}</th><th className="n">{money(lines.reduce((t, l) => t + Math.round(Number(l.amount) * 100), 0) / 100)}</th></tr>
+                {lines.map((l, i) => (
+                  <tr key={i}><td>{l.label}</td><td className="n">{l.unit === "$" ? money(l.quantity) : `${amount(l.quantity)} ${l.unit}`}</td><td className="n">{l.rate}</td><td className="n">{money(l.amount)}</td></tr>
+                ))}
+              </tbody>
+            );
+          })}
+          <tbody>
+            <tr className="group"><th colSpan={3}>Subtotal</th><th className="n">{money(d.subtotal)}</th></tr>
+            <tr><td colSpan={3}>HST</td><td className="n">{money(d.hst)}</td></tr>
+            {Number(d.rebate) !== 0 && <tr><td colSpan={3}>Ontario Electricity Rebate</td><td className="n">{money(d.rebate)}</td></tr>}
+            <tr className="group"><th colSpan={3}>Total</th><th className="n">{money(bill.total)}</th></tr>
+          </tbody>
+        </table>
+      </div>
+      <p className="muted">Rates used: {d.rates.map(([code, from]) => `${code} from ${from}`).join(", ")}.</p>
+    </article>
+  );
+}
+
+export function Bills({ onError }: { onError: (e: unknown) => void }) {
+  const [runs, setRuns] = useState<Run[] | null>(null);
+  const [run, setRun] = useState<Run | null>(null);
+  const [search, setSearch] = useState("");
+  const [rows, setRows] = useState<Row[]>([]);
+  const [open, setOpen] = useState<number | null>(null);
+  const [bill, setBill] = useState<Bill | null>(null);
+
+  useEffect(() => {
+    api<Run[]>("/bill-runs").then((r) => { setRuns(r); setRun(r.find((x) => x.bills > 0) ?? r[0] ?? null); }).catch(onError);
+  }, [onError]);
+  useEffect(() => {
+    if (!run) return;
+    let current = true;
+    const wait = setTimeout(() => {
+      api<Row[]>(`/bill-runs/${run.bill_run_id}/bills?q=${encodeURIComponent(search.trim())}`)
+        .then((r) => { if (current) { setRows(r); setOpen(r[0]?.bill_id ?? null); } }).catch(onError);
+    }, 200);
+    return () => { current = false; clearTimeout(wait); };
+  }, [run, search, onError]);
+  useEffect(() => {
+    let current = true;
+    if (open === null) setBill(null);
+    else api<Bill>(`/bills/${open}`).then((b) => current && setBill(b)).catch(onError);
+    return () => { current = false; };
+  }, [open, onError]);
+
+  if (!runs) return <main />;
+  if (!run) return <main className="single"><p className="empty">No billing runs yet. Start one with: python -m openmdm bill START END</p></main>;
+  return (
+    <main>
+      <nav aria-label="Bills">
+        <div className="filters one">
+          <select aria-label="Billing run" value={run.bill_run_id} onChange={(e) => setRun(runs.find((r) => r.bill_run_id === Number(e.target.value))!)}>
+            {runs.map((r) => <option key={r.bill_run_id} value={r.bill_run_id}>Run {r.bill_run_id}: {r.period_start} to {r.period_end}</option>)}
+          </select>
+          <input type="search" aria-label="Find an account or meter" placeholder="Account or meter number" value={search} onChange={(e) => setSearch(e.target.value)} />
+        </div>
+        <div className="summary">
+          <b>{count(run.bills, "bill")}, {money(run.amount_due)}</b>
+          {run.corrections > 0 && <span>{count(run.corrections, "correction")}</span>}
+          {run.held.map((h) => <span key={h.reason} className="muted">{count(h.accounts, "account")} held. {h.reason}</span>)}
+        </div>
+        <ul>
+          {rows.map((r) => (
+            <li key={r.bill_id}>
+              <button aria-current={open === r.bill_id} onClick={() => setOpen(r.bill_id)}>
+                <span><b>{r.account_id}</b><span>{money(r.total)}</span></span>
+                <span className="muted">{r.meter_id}, {amount(r.kwh)} kWh{r.replaces ? ", correction" : ""}</span>
+              </button>
+            </li>
+          ))}
+          {rows.length === 100 && <li className="more muted">Showing the first 100. Search to find others.</li>}
+        </ul>
+      </nav>
+      <section>{bill ? <BillView bill={bill} onOpen={setOpen} /> : <p className="empty">No bills to show.</p>}</section>
+    </main>
+  );
+}
